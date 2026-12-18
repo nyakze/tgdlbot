@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+*.pyo
+config.py
+.env
+data/
+.pytest_cache/
+.git
+.gitignore
+README.md
+LICENSE
+example.config.py

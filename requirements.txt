@@ -1,0 +1,9 @@
+yt-dlp[default,curl-cffi]
+# Threads extractor — upstream yt-dlp still has none (site-request #7523);
+# the plugin scrapes the crawler-rendered post JSON
+yt-dlp-threads
+pyTelegramBotAPI
+requests
+cryptography
+gallery-dl
+bgutil-ytdlp-pot-provider

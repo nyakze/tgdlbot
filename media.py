@@ -1,0 +1,1614 @@
+"""Media machinery: format selection, downloading, compatibility remuxing."""
+
+import functools
+import hashlib
+import json
+import os
+import random
+import re
+import secrets
+import shutil
+import subprocess
+import time
+import xml.etree.ElementTree as ET
+from urllib.parse import urlparse
+
+import requests
+import yt_dlp
+from yt_dlp.utils import DownloadCancelled, DownloadError, encode_base_n
+
+try:
+    from yt_dlp.networking.impersonate import ImpersonateTarget
+except ImportError:  # curl_cffi not available
+    ImpersonateTarget = None
+
+import config
+from formatting import _fmt_bytes
+from settings import (
+    data_dir,
+    fallback_proxy_url,
+    guest_maxsize,
+    impersonate_target,
+    js_runtime,
+    max_filesize,
+    max_height_default,
+    pot_provider_url,
+    relay_proxy_urls,
+    transcode_maxsize,
+    yandex_oauth_token,
+)
+from status import YdlStageLogger
+from storage import (
+    access_log,
+    canonical_url,
+    db_query,
+    decrypt_cookie,
+    get_global_cookie_file,
+    platform_for_url,
+    _domain_matches,
+)
+
+# extensions delivered as audio messages (/audio output and audio-only sources
+# like SoundCloud, Bandcamp or podcasts)
+AUDIO_EXTS = (".mp3", ".m4a", ".aac", ".ogg", ".opus", ".flac", ".wav")
+
+
+AUTH_ERROR_MARKERS = (
+    "sign in",
+    "login required",
+    "log in to access",
+    "cookies are no longer valid",
+    "not a bot",
+    "http error 401",
+    "http error 403",
+    "confirm your age",
+    "members-only",
+    "private account",
+    "requiring login",
+    # Instagram's logged-out ruling for posts hidden from some audiences
+    # (age/sensitive gate): the same post extracts from a logged-in session.
+    # Matching the tail keeps the typographic apostrophe variant covered.
+    "available to everyone",
+    "certain audiences",
+    # yt-dlp's generic login hint appended by raise_login_required
+    "use --cookies",
+)
+
+
+def _is_auth_error(e: Exception) -> bool:
+    err = str(e).lower()
+    if isinstance(e, subprocess.CalledProcessError) and e.stderr:
+        err += " " + e.stderr.lower()
+    return any(marker in err for marker in AUTH_ERROR_MARKERS)
+
+
+def _is_ig_cookie_probe_error(e: Exception) -> bool:
+    """Instagram's logged-in media-info call rejected the stored cookies.
+
+    The stored session is an Instagram *app* session — the web
+    `/media/<id>/info/` endpoint answers HTTP 400 for some posts even though
+    anonymous extraction of the same public post works. For gated posts it
+    serves a login/challenge HTML page instead of JSON, which surfaces as
+    `Failed to parse JSON ... '<!DOCTYPE ...'`. Callers retry without the
+    cookie file.
+    """
+    err = str(e).lower()
+    if "video info extraction failed" in err and "http error 4" in err:
+        return True
+    return "failed to parse json" in err and (
+        "<!doctype" in err or "<html" in err
+    )
+
+
+def _route_name(proxy: str | None) -> str:
+    """Human-readable gateway label for stats: direct / relayN / home."""
+    if not proxy:
+        return "direct"
+    if fallback_proxy_url and proxy == fallback_proxy_url:
+        return "home"
+    for i, r in enumerate(relay_proxy_urls):
+        if r == proxy:
+            return f"relay{i + 1}"
+    return "direct"
+
+
+def _user_max_height(user_id: int | None) -> int:
+    """Per-user resolution cap (hidden /quality command), fallback to config."""
+    if user_id:
+        try:
+            row = db_query(
+                "SELECT value FROM bot_kv WHERE key = ?", (f"quality:{user_id}",),
+                fetchone=True,
+            )
+            if row and row[0]:
+                return int(row[0])
+        except Exception:
+            pass
+    return max_height_default
+
+
+def _format_size(f: dict) -> float | None:
+    return f.get("filesize") or f.get("filesize_approx")
+
+
+def _select_format(
+    ctx: dict, max_height: int | None = None, max_size: int | None = None
+):
+    """yt-dlp format selector: best video (+ m4a audio) that fits the size cap.
+
+    Avoids VP9/AV1/HEVC since they don't play everywhere on Telegram (formats with
+    unknown codecs, like Instagram's progressive ones, are usually H.264). Formats
+    with unknown size are only used when nothing with a known size fits; yt-dlp's
+    max_filesize still guards those during the download.
+
+    `max_height` caps the resolution (default from config, usually 720p) —
+    keeps downloads small; only if nothing fits the cap is the smallest
+    available format used. `max_size` is the effective download cap for this
+    path (guest jobs pass min(max_filesize, guest_maxsize)) — the manifest
+    sizes must fit it, or yt-dlp aborts the stream halfway through.
+    """
+    non_h264_codecs = ("vp", "av01", "hev", "hvc", "h265", "bytevc")
+    formats = ctx["formats"]  # sorted worst -> best by yt-dlp
+    audios = [
+        f
+        for f in formats
+        if f.get("vcodec") == "none"
+        and f.get("acodec") != "none"
+        and f.get("ext") in ("m4a", "mp4")
+    ]
+    best_audio = audios[-1] if audios else None
+
+    candidates: list[tuple[float | None, dict]] = []
+    for f in formats:
+        if f.get("vcodec") == "none":
+            continue
+        if f.get("acodec") != "none":
+            candidates.append((_format_size(f), f))
+        elif best_audio and f.get("ext") == "mp4":
+            video_size, audio_size = _format_size(f), _format_size(best_audio)
+            candidates.append(
+                (
+                    video_size + audio_size if video_size and audio_size else None,
+                    {
+                        "format_id": f"{f['format_id']}+{best_audio['format_id']}",
+                        "ext": "mp4",
+                        "requested_formats": [f, best_audio],
+                        "protocol": f"{f.get('protocol')}+{best_audio.get('protocol')}",
+                        "width": f.get("width"),
+                        "height": f.get("height"),
+                        "vcodec": f.get("vcodec"),
+                        "acodec": best_audio.get("acodec"),
+                    },
+                )
+            )
+
+    h264_only = [
+        c
+        for c in candidates
+        if not (c[1].get("vcodec") or "").lower().startswith(non_h264_codecs)
+    ]
+    # iOS can't decode VP9/AV1/HEVC in MP4 (broken playback, broken aspect
+    # ratio, can't save) — never pick them while any H.264-ish format exists,
+    # even if its size is unknown while theirs is known.
+    candidates = h264_only or candidates
+
+    # Resolution cap: prefer formats within `max_height`; if none fit (some
+    # sources only publish 1080p+), fall back to the smallest available.
+    cap = max_height if max_height is not None else max_height_default
+    if cap:
+        heights = [c[1].get("height") or 0 for c in candidates]
+        if any(h and h <= cap for h in heights):
+            candidates = [
+                c for c in candidates if not c[1].get("height") or c[1]["height"] <= cap
+            ]
+        elif any(heights):
+            smallest = min(h for h in heights if h)
+            candidates = [c for c in candidates if (c[1].get("height") or 0) <= smallest]
+
+    if not candidates:
+        if formats:
+            yield formats[-1]
+        return
+
+    def rank(item: tuple[int, tuple[float | None, dict]]) -> tuple[bool, int]:
+        index, (_, f) = item
+        vcodec = (f.get("vcodec") or "").lower()
+        return (not vcodec.startswith(non_h264_codecs), index)
+
+    indexed = list(enumerate(candidates))
+    budget = (max_size if max_size is not None else max_filesize) * 0.95
+    fitting = [c for c in indexed if c[1][0] and c[1][0] <= budget]
+    unknown = [c for c in indexed if not c[1][0]]
+
+    if fitting:
+        yield max(fitting, key=rank)[1][1]
+    elif unknown:
+        yield max(unknown, key=rank)[1][1]
+    else:
+        # Everything is too big: pick the smallest so yt-dlp aborts with a clear reason
+        yield min(candidates, key=lambda c: c[0] or 0)[1]
+
+
+def _is_transient_error(e: Exception) -> bool:
+    """Check if a yt-dlp error is transient (rate limiting, network issue) and worth retrying."""
+    if isinstance(e, DownloadCancelled):
+        return False
+
+    err = str(e).lower()
+
+    if any(
+        phrase in err
+        for phrase in ["rate-limit", "rate limit", "too many requests", "429"]
+    ):
+        return True
+
+    if "confirm your age" in err or "inappropriate for some users" in err:
+        return False
+
+    if "[youtube]" in err and "sign in" in err:
+        return True
+
+    if "login required" in err:
+        return True
+
+    if "http error 5" in err:
+        return True
+
+    if any(
+        phrase in err
+        for phrase in [
+            "timeout",
+            "connection reset",
+            "connection refused",
+            "connection closed",
+            "eof",
+            "name resolution",
+        ]
+    ):
+        return True
+
+    return False
+
+
+def _cookie_for(url: str, tag: str) -> str | None:
+    """Write platform cookies to a temp file, return its path (or None)."""
+    platform = platform_for_url(url)
+    if not platform:
+        return None
+    # Unique name: guest/inline jobs run concurrently and share the output
+    # folder — a fixed path lets one job delete the cookie file under another
+    # gallery-dl/yt-dlp process.
+    path = (
+        f"{config.output_folder}/cookies_{tag}_{platform}_"
+        f"{secrets.token_hex(4)}.txt"
+    )
+    return path if get_global_cookie_file(platform, path) else None
+
+
+def _proxy_chain() -> list[str | None]:
+    """Retry chain for downloads: direct → random relay VPS → home fallback."""
+    relays = list(relay_proxy_urls)
+    random.shuffle(relays)
+    chain: list[str | None] = [None, *relays]
+    if fallback_proxy_url:
+        chain.append(fallback_proxy_url)
+    return chain
+
+
+def _probe_video_meta(path: str) -> dict:
+    """Probe the delivered file: codec + display width/height + duration.
+
+    Telegram's own media detection silently gives up on bigger files (observed
+    on ~20 MB ones): sendVideo then stamps default 320x320 / duration 0
+    attributes and iOS renders a square, unsavable video. So the values are
+    probed here and sent explicitly with the message. Portrait phone clips are
+    stored landscape + rotation matrix — Telegram wants display dimensions,
+    hence the swap. Never raises: missing values just stay None.
+    """
+    meta = {"codec": "", "width": None, "height": None, "duration": None}
+    try:
+        out = subprocess.run(
+            [
+                "ffprobe", "-v", "error", "-select_streams", "v:0",
+                "-show_entries",
+                "stream=codec_name,width,height:stream_side_data=rotation"
+                ":format=duration",
+                "-of", "json", path,
+            ],
+            capture_output=True, text=True, timeout=60,
+        )
+        data = json.loads(out.stdout or "{}")
+        stream = (data.get("streams") or [{}])[0]
+        width, height = stream.get("width"), stream.get("height")
+        rotation = next(
+            (
+                sd.get("rotation")
+                for sd in (stream.get("side_data_list") or [])
+                if sd.get("rotation")
+            ),
+            0,
+        )
+        if width and height and abs(rotation) % 180 == 90:
+            width, height = height, width
+        meta["codec"] = stream.get("codec_name") or ""
+        meta["width"] = width or None
+        meta["height"] = height or None
+        duration = float((data.get("format") or {}).get("duration") or 0)
+        meta["duration"] = int(round(duration)) or None
+    except Exception:
+        pass
+    return meta
+
+
+def _probe_audio_meta(path: str) -> dict:
+    """duration + title/artist tags of an audio file (ffprobe).
+
+    Without them send_audio writes duration 0 (the player shows 00:00 until
+    playback starts) and the bare file name as the track title.
+    """
+    meta = {"duration": None, "title": "", "artist": ""}
+    try:
+        out = subprocess.run(
+            [
+                "ffprobe", "-v", "error",
+                "-show_entries", "format=duration:format_tags=title,artist",
+                "-of", "json", path,
+            ],
+            capture_output=True, text=True, timeout=60,
+        )
+        data = json.loads(out.stdout or "{}")
+        fmt = data.get("format") or {}
+        tags = {str(k).lower(): v for k, v in (fmt.get("tags") or {}).items()}
+        meta["title"] = str(tags.get("title") or "").strip()
+        meta["artist"] = str(tags.get("artist") or "").strip()
+        duration = float(fmt.get("duration") or 0)
+        meta["duration"] = int(round(duration)) or None
+    except Exception:
+        pass
+    return meta
+
+
+def _video_send_params(path: str, fallback: dict | None = None) -> dict:
+    """width/height/duration kwargs for send_video / InputMediaVideo.
+
+    Probed from the actual file; `fallback` (the yt-dlp download entry) fills
+    in what the probe could not read. Unknown values are omitted entirely —
+    the API treats them as "detect yourself", which is exactly what fails.
+    """
+    meta = _probe_video_meta(path)
+    fb = fallback or {}
+    params = {}
+    width = meta["width"] or fb.get("width")
+    height = meta["height"] or fb.get("height")
+    duration = meta["duration"] or fb.get("duration")
+    if width:
+        params["width"] = int(width)
+    if height:
+        params["height"] = int(height)
+    if duration:
+        params["duration"] = int(round(float(duration)))
+    return params
+
+
+def _remux_faststart(path: str, on_stage=None) -> tuple[str, bool]:
+    """Make the file stream progressively and play everywhere (incl. iOS).
+
+    Normally just moves the moov atom to the front (faststart). If the video
+    is not H.264 (e.g. VP9/AV1 — which iOS can't decode: broken aspect
+    ratio, no playback, can't save), it is transcoded to H.264/AAC first.
+    Returns (path, transcoded) — the flag feeds the /stats counter.
+    """
+    ext = os.path.splitext(path)[1].lower()
+    if ext not in (".mp4", ".m4v", ".mov"):
+        return path, False
+    codec = _probe_video_meta(path)["codec"]
+    transcoded = False
+    tmp = path + ".fs.mp4"
+    try:
+        if codec in ("", "h264"):
+            cmd = [
+                "ffmpeg", "-y", "-i", path,
+                "-c", "copy", "-movflags", "+faststart", tmp,
+            ]
+        elif os.path.getsize(path) > transcode_maxsize:
+            # Too big to transcode on this box (RAM/CPU) — deliver as-is,
+            # just make it streamable. Some devices may not play the codec.
+            access_log(
+                f"transcode skipped ({codec}, {_fmt_bytes(os.path.getsize(path))} > "
+                f"{_fmt_bytes(transcode_maxsize)}): {os.path.basename(path)}"
+            )
+            cmd = [
+                "ffmpeg", "-y", "-i", path,
+                "-c", "copy", "-movflags", "+faststart", tmp,
+            ]
+        else:
+            transcoded = True
+            access_log(
+                f"transcoding {codec} -> h264 for compatibility: "
+                f"{os.path.basename(path)}"
+            )
+            if on_stage:
+                try:
+                    on_stage()
+                except Exception:
+                    pass
+            cmd = [
+                "ffmpeg", "-y", "-i", path,
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+                "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-b:a", "160k",
+                "-movflags", "+faststart", tmp,
+            ]
+        subprocess.run(cmd, check=True, capture_output=True)
+        os.replace(tmp, path)
+    except Exception as e:
+        access_log(f"faststart remux failed: {str(e)[:100]}")
+        if os.path.exists(tmp):
+            os.remove(tmp)
+    return path, transcoded
+
+
+def _ydl_net_opts() -> dict:
+    """Shared yt-dlp options: TLS impersonation + PO token provider.
+
+    Impersonation (curl-cffi) makes requests look like a real browser —
+    without it YouTube answers "Sign in to confirm you're not a bot" from
+    many IPs even with valid cookies.
+    """
+    opts: dict = {}
+    if impersonate_target and ImpersonateTarget is not None:
+        opts["impersonate"] = ImpersonateTarget.from_str(impersonate_target)
+    if pot_provider_url:
+        opts["extractor_args"] = {
+            "youtubepot-bgutilhttp": {"base_url": [pot_provider_url]}
+        }
+    return opts
+
+
+def _build_ydl_opts(
+    token: str | int,
+    format_sel,
+    max_size: int,
+    *,
+    audio: bool = False,
+    on_stage=None,
+) -> dict:
+    """Shared yt-dlp option skeleton for the PM and guest/inline paths.
+
+    Keeps both delivery paths from drifting apart (they used to build their
+    own dicts with subtle differences). Progress hooks and cookies differ per
+    path and are added by the caller. `on_stage` receives stage keys
+    ("fetching", "player", "token", "challenges", ...) as yt-dlp works
+    through the extraction.
+    """
+    opts: dict = {
+        "format": format_sel,
+        # playlist_index keeps carousel entries from overwriting one file
+        # (a single video renders it empty → "token_.ext")
+        "outtmpl": f"{config.output_folder}/{token}_%(playlist_index|)s.%(ext)s",
+        "max_filesize": max_size,
+        "socket_timeout": 30,
+        # yt-dlp caches player sigfuncs and friends; the container has no
+        # writable HOME for the non-root bot user (/.cache -> PermissionError)
+        "cachedir": os.path.join(data_dir, "yt-dlp-cache"),
+    }
+    if on_stage is not None:
+        opts["logger"] = YdlStageLogger(on_stage)
+    if audio:
+        opts["postprocessors"] = [
+            {"key": "FFmpegExtractAudio", "preferredcodec": "mp3"},
+            # title/artist tags: players and cache-hit audio show a real name
+            {"key": "FFmpegMetadata"},
+        ]
+    if js_runtime is not None:
+        opts["js_runtimes"] = js_runtime
+        opts["remote_components"] = {"ejs:github"}
+    opts.update(_ydl_net_opts())
+    return opts
+
+
+def _moon_bar(perc: float) -> tuple[str, str]:
+    """Cute progress indicators: moon phase (🌑→🌕) + a block bar."""
+    index = min(4, int(perc) // 20)
+    return ["🌑", "🌒", "🌓", "🌔", "🌕"][index], "▰" * index + "▱" * (5 - index)
+
+
+# --- Yandex Music ----------------------------------------------------------
+# music.yandex.ru's web handlers (what yt-dlp uses) are dead: the site now
+# answers them with its SPA page instead of JSON. The official API works, but
+# needs an OAuth token — link an account with the /yamusic command. Download
+# flow mirrors yandex-music-api / yamusic-tui: download-info -> signed link.
+
+_YAMUSIC_TRACK_RE = re.compile(
+    r"/album/(?P<album>\d+)/track/(?P<track>\d+)"
+)
+_YAMUSIC_ALBUM_RE = re.compile(r"/album/(?P<album>\d+)(?:/|$|[?#])")
+_YAMUSIC_HOST_RE = re.compile(r"https?://music\.yandex\.(?:ru|kz|ua|by|com)/")
+
+
+def yamusic_track_id(url: str) -> tuple[str, str] | None:
+    """(album_id, track_id) for a Yandex Music track URL, else None."""
+    if not _YAMUSIC_HOST_RE.match(url or ""):
+        return None
+    m = _YAMUSIC_TRACK_RE.search(url or "")
+    return (m.group("album"), m.group("track")) if m else None
+
+
+def yamusic_album_id(url: str) -> str | None:
+    """Album id for a Yandex Music album URL (no /track/ part), else None."""
+    if not _YAMUSIC_HOST_RE.match(url or "") or yamusic_track_id(url):
+        return None
+    m = _YAMUSIC_ALBUM_RE.search(url or "")
+    return m.group("album") if m else None
+
+
+def yamusic_non_track(url: str) -> bool:
+    """True for Yandex Music URLs that are neither a track nor an album.
+
+    That is playlists, artist pages and the like — albums have their own API
+    flow (`_fetch_yamusic_album`).
+    """
+    return bool(_YAMUSIC_HOST_RE.match(url or "")) and not (
+        yamusic_track_id(url) or yamusic_album_id(url)
+    )
+
+
+_AUDIO_HOSTS = ("soundcloud.com", "bandcamp.com", "mixcloud.com", "audiomack.com", "hearthis.at")
+
+
+def looks_like_audio(url: str) -> bool:
+    """Best effort: this source delivers a track, not a video.
+
+    Used for card texts ("the track will appear here") — wrong guesses only
+    change wording, never behaviour.
+    """
+    if yamusic_track_id(url) or yamusic_album_id(url):
+        return True
+    try:
+        host = urlparse(url).netloc.lower()
+    except Exception:
+        return False
+    return any(_domain_matches(host, h) for h in _AUDIO_HOSTS)
+
+
+def yamusic_token() -> str:
+    """OAuth token for the Yandex Music API (config value or /yamusic link)."""
+    if yandex_oauth_token:
+        return yandex_oauth_token
+    row = db_query(
+        "SELECT value FROM bot_kv WHERE key = 'yandex_oauth'", fetchone=True
+    )
+    if row and row[0]:
+        return decrypt_cookie(row[0])
+    raise DownloadError(
+        "Yandex Music needs an OAuth token — run /yamusic to link an account"
+    )
+
+
+def _tag_mp3(path: str, meta: dict, cover_url: str | None = None) -> None:
+    """Write ID3 tags (and cover art) into the mp3 — best effort, never raises.
+
+    So Telegram/audio players show "Song — Artist" instead of the filename.
+    """
+    tmp = path + ".tag.mp3"
+    cover = path + ".cover.jpg"
+    have_cover = False
+    try:
+        if cover_url:
+            r = requests.get(cover_url, timeout=30)
+            if r.status_code == 200 and r.content:
+                with open(cover, "wb") as f:
+                    f.write(r.content)
+                have_cover = True
+        cmd = ["ffmpeg", "-y", "-i", path]
+        if have_cover:
+            cmd += ["-i", cover, "-map", "0:a", "-map", "1:0"]
+        else:
+            cmd += ["-map", "0:a"]
+        cmd += ["-c", "copy", "-id3v2_version", "3"]
+        for k, v in meta.items():
+            if v:
+                cmd += ["-metadata", f"{k}={v}"]
+        if have_cover:
+            cmd += [
+                "-metadata:s:v", "title=Album cover",
+                "-metadata:s:v", "comment=Front (Cover)",
+            ]
+        cmd += [tmp]
+        subprocess.run(cmd, check=True, capture_output=True)
+        os.replace(tmp, path)
+    except Exception as e:
+        access_log(f"id3 tagging failed: {str(e)[:100]}")
+        if os.path.exists(tmp):
+            os.remove(tmp)
+    finally:
+        if os.path.exists(cover):
+            os.remove(cover)
+
+
+def _yamusic_api_result(js: dict):
+    """`result` from a Yandex Music API response, or a readable DownloadError."""
+    if "result" not in js:
+        err = js.get("error") or {}
+        raise DownloadError(
+            f"Yandex Music API error: {err.get('message') or err.get('name') or js}"
+        )
+    return js["result"]
+
+
+def _yamusic_headers() -> dict:
+    return {
+        "Authorization": f"OAuth {yamusic_token()}",
+        "X-Yandex-Music-Client": "YandexMusicAndroid/240",
+    }
+
+
+def _yamusic_download(track_id: str, headers: dict) -> bytes:
+    """One track's audio bytes: download-info -> signed get-mp3 link."""
+    try:
+        # note the plural "/tracks/" — the singular form 404s
+        infos = _yamusic_api_result(
+            requests.get(
+                f"https://api.music.yandex.net/tracks/{track_id}/download-info",
+                headers=headers,
+                timeout=30,
+            ).json()
+        )
+    except DownloadError:
+        raise
+    except Exception as e:
+        raise DownloadError(f"Yandex Music API error: {str(e)[:150]}")
+    if not infos:
+        raise DownloadError("Yandex Music: no downloadable formats for this track")
+    # mp3 plays everywhere (iOS!) — prefer it, best bitrate first
+    infos.sort(key=lambda d: (d.get("codec") != "mp3", -(d.get("bitrate") or 0)))
+    try:
+        xml = requests.get(infos[0]["downloadInfoUrl"], timeout=30).text
+        root = ET.fromstring(xml)
+        host = root.findtext("host") or ""
+        path = root.findtext("path") or ""
+        ts = root.findtext("ts") or ""
+        s = root.findtext("s") or ""
+        key = hashlib.md5(
+            ("XGRlBW9FXlekgbPrRHuSiA" + path[1:] + s).encode()
+        ).hexdigest()
+        resp = requests.get(
+            f"https://{host}/get-mp3/{key}/{ts}{path}?track-id={track_id}",
+            timeout=300,
+        )
+        resp.raise_for_status()
+    except Exception as e:
+        raise DownloadError(f"Yandex Music download failed: {str(e)[:150]}")
+    return resp.content
+
+
+def _yamusic_meta(
+    track: dict, album: dict | None = None, position: int | None = None
+) -> tuple[dict, str, str, str]:
+    """(ID3 tags, title, artists, cover URL) for one API track object."""
+    artists = ", ".join(
+        a.get("name", "") for a in track.get("artists", []) if a.get("name")
+    )
+    title = track.get("title") or str(track.get("id") or "")
+    album_info = album or (track.get("albums") or [{}])[0]
+    cover = album_info.get("coverUri") or track.get("coverUri") or ""
+    if cover:
+        cover = "https://" + cover.replace("%%", "orig")
+    if position is not None:
+        track_no = (track.get("trackPosition") or {}).get("index") or position
+    else:
+        track_no = (album_info.get("trackPosition") or {}).get("index") or ""
+    meta = {
+        "title": title,
+        "artist": artists,
+        "album": album_info.get("title") or "",
+        "date": album_info.get("year") or "",
+        "track": track_no or "",
+        "genre": track.get("genre") or "",
+    }
+    return meta, title, artists, cover
+
+
+def _write_yamusic_track(
+    track_id: str,
+    track: dict,
+    out_dir: str,
+    headers: dict,
+    *,
+    album: dict | None = None,
+    position: int | None = None,
+    page_url: str = "",
+) -> tuple[str, dict]:
+    """Download + tag one API track object. (path, info)."""
+    content = _yamusic_download(track_id, headers)
+    meta, title, artists, cover = _yamusic_meta(track, album, position)
+    full_title = f"{artists} - {title}" if artists else title
+    out = os.path.join(out_dir, f"yamusic_{track_id}.mp3")
+    with open(out, "wb") as f:
+        f.write(content)
+    # proper ID3 tags so players show "Song — Artist", not the filename
+    _tag_mp3(out, meta, cover_url=cover or None)
+    access_log(f"yandex music downloaded: {full_title[:80]}")
+    info = {
+        "id": track_id,
+        "title": full_title[:200],
+        "artist": artists,
+        "webpage_url": page_url,
+        "thumbnail": cover or None,
+        "duration": (track.get("durationMs") or 0) / 1000 or None,
+    }
+    return out, info
+
+
+def _fetch_yamusic_track(url: str, out_dir: str) -> tuple[str, dict]:
+    """Download one Yandex Music track via the official API. (path, info)."""
+    _, track_id = yamusic_track_id(url)
+    headers = _yamusic_headers()
+    try:
+        # metadata: POST /tracks (batch form), like yandex-music-api does
+        track = _yamusic_api_result(
+            requests.post(
+                "https://api.music.yandex.net/tracks",
+                data={"track-ids": track_id, "with-positions": "False"},
+                headers=headers,
+                timeout=30,
+            ).json()
+        )[0]
+    except DownloadError:
+        raise
+    except Exception as e:
+        raise DownloadError(f"Yandex Music API error: {str(e)[:150]}")
+    return _write_yamusic_track(
+        str(track_id), track, out_dir, headers, page_url=url
+    )
+
+
+def _fetch_yamusic_album(
+    url: str, out_dir: str, on_track=None, max_tracks: int = 50
+) -> tuple[list[str], list[dict], dict]:
+    """Download every track of a Yandex Music album via the official API.
+
+    Returns (paths, per-track infos, album info). `on_track(done, total, title)`
+    is called before each track download so the status card can show progress.
+    A single broken track is skipped; the album still delivers the rest.
+    """
+    album_id = yamusic_album_id(url)
+    if not album_id:
+        raise DownloadError("Not a Yandex Music album URL")
+    headers = _yamusic_headers()
+    try:
+        # one request gives the whole track list with full metadata
+        album = _yamusic_api_result(
+            requests.get(
+                f"https://api.music.yandex.net/albums/{album_id}/with-tracks",
+                headers=headers,
+                timeout=30,
+            ).json()
+        )
+    except DownloadError:
+        raise
+    except Exception as e:
+        raise DownloadError(f"Yandex Music API error: {str(e)[:150]}")
+
+    tracks = [
+        t for volume in (album.get("volumes") or []) for t in (volume or [])
+    ]
+    if not tracks and album.get("tracks"):  # alternate response shape
+        tracks = list(album["tracks"])
+    playable = [
+        t for t in tracks
+        if t.get("id") is not None and t.get("available") is not False
+    ]
+    if not playable:
+        raise DownloadError("Yandex Music: this album has no downloadable tracks")
+
+    selected = playable[:max_tracks]
+    paths: list[str] = []
+    infos: list[dict] = []
+    errors: list[str] = []
+    for idx, track in enumerate(selected, start=1):
+        track_id = str(track["id"])
+        label = track.get("title") or track_id
+        if on_track:
+            try:
+                on_track(idx, len(selected), label)
+            except Exception:
+                pass
+        try:
+            path, info = _write_yamusic_track(
+                track_id,
+                track,
+                out_dir,
+                headers,
+                album=album,
+                position=idx,
+                page_url=(
+                    f"https://music.yandex.ru/album/{album_id}/track/{track_id}"
+                ),
+            )
+            paths.append(path)
+            infos.append(info)
+        except DownloadError as e:
+            errors.append(f"{label}: {str(e)[:120]}")
+            access_log(
+                f"yandex music track skipped ({track_id}): {str(e)[:120]}"
+            )
+    if not paths:
+        detail = errors[-1] if errors else "no downloadable tracks"
+        raise DownloadError(f"Yandex Music album failed: {detail}")
+
+    cover = album.get("coverUri") or ""
+    if cover:
+        cover = "https://" + cover.replace("%%", "orig")
+    info = {
+        "id": album_id,
+        "title": album.get("title") or f"Album {album_id}",
+        "webpage_url": url,
+        "thumbnail": cover or None,
+        "track_count": len(playable),
+        "downloaded": len(paths),
+        "truncated": max(0, len(playable) - len(selected)),
+        "limit": max_tracks,
+        "errors": errors,
+    }
+    return paths, infos, info
+
+
+_IG_STORY_ITEM_RE = re.compile(
+    r"^(https?://(?:www\.)?instagram\.com)/stories/(?!highlights/)[^/?#]+/(\d+)"
+)
+
+# Instagram's base-64 alphabet for media shortcodes
+_IG_CODE_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+
+# Share-sheet links (`instagram.com/share/<token>`): yt-dlp has no extractor
+# for them. The token only 302s to the real post for mobile clients — a
+# desktop UA gets an error page, and yt-dlp's generic extractor reports the
+# redirect target (the site root or a recaptcha page) as "Unsupported URL".
+_IG_SHARE_RE = re.compile(
+    r"^https?://(?:[a-z0-9-]+\.)*instagram\.com/share/", re.IGNORECASE
+)
+_IG_POST_PATH_RE = re.compile(r"^/(?:p|reel|reels|tv)/[^/?#]+")
+_IG_MOBILE_UA = (
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
+    "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 "
+    "Mobile/15E148 Safari/604.1"
+)
+
+# Instagram's web API rejects app-session cookies (exports from the phone
+# app), while the mobile endpoint accepts them. yt-dlp switches API hosts with
+# `app_id=ios`, but keeps sending a desktop User-Agent, which i.instagram.com
+# answers with a 404 HTML page — override it for that attempt.
+_IG_APP_UA = (
+    "Instagram 289.0.0.77.109 (iPhone13,2; iOS 17_0; en_US; en; "
+    "scale=3.00; 1170x2532; 314665256)"
+)
+
+
+def _use_ig_app_api(opts: dict) -> None:
+    """Make the next Instagram extraction use the mobile API (app sessions)."""
+    args = dict(opts.get("extractor_args") or {})
+    args["instagram"] = {"app_id": ["ios"]}
+    opts["extractor_args"] = args
+    headers = dict(opts.get("http_headers") or {})
+    headers["User-Agent"] = _IG_APP_UA
+    opts["http_headers"] = headers
+
+
+def _use_ig_web_api(opts: dict) -> None:
+    """Undo `_use_ig_app_api` before retrying anonymously on the web API."""
+    args = dict(opts.get("extractor_args") or {})
+    args.pop("instagram", None)
+    if args:
+        opts["extractor_args"] = args
+    else:
+        opts.pop("extractor_args", None)
+    headers = dict(opts.get("http_headers") or {})
+    if headers.get("User-Agent") == _IG_APP_UA:
+        headers.pop("User-Agent")
+    if headers:
+        opts["http_headers"] = headers
+    else:
+        opts.pop("http_headers", None)
+
+
+def _cookie_copy(path: str, suffix: str) -> str:
+    """Disposable cookie-file copy for one yt-dlp attempt.
+
+    Instagram's extractor clears the `sessionid` cookie when the web API
+    redirects to the login page, and yt-dlp saves the gutted jar back into the
+    file it was given. The mobile-API retry needs the original session, so
+    every attempt gets its own copy of the pristine file.
+    """
+    dest = f"{path}.{suffix}"
+    try:
+        shutil.copyfile(path, dest)
+        return dest
+    except OSError:
+        return path
+
+
+def _cookie_header(path: str) -> str:
+    """`Cookie:` header value from a Netscape file (instagram host only)."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return _cookie_header_text(f.read())
+    except OSError:
+        return ""
+
+
+def _cookie_header_text(data: str) -> str:
+    """`Cookie:` header value from Netscape text (instagram host only)."""
+    pairs: list[str] = []
+    for line in (data or "").splitlines():
+        line = line.strip()
+        if line.startswith("#HttpOnly_"):
+            line = line[len("#HttpOnly_"):]
+        elif not line or line.startswith("#"):
+            continue
+        parts = line.split("\t")
+        if len(parts) < 7:
+            continue
+        if "instagram.com" in parts[0]:
+            pairs.append(f"{parts[5]}={parts[6]}")
+    return "; ".join(pairs)
+
+
+def _ig_shortcode_to_pk(code: str) -> int | None:
+    n = 0
+    try:
+        for ch in code:
+            n = n * 64 + _IG_CODE_CHARS.index(ch)
+    except ValueError:
+        return None
+    return n or None
+
+
+def _ig_app_probe(url: str, cookie_file: str) -> tuple[bool, str]:
+    """Ask the mobile API for this post with the stored session.
+
+    Returns `(has_media, summary)`. The summary goes to the access log: it
+    distinguishes a dead session ("We're sorry…", `login_required`) from a
+    post the account is not allowed to see (the audience-gate ruling), which
+    yt-dlp's KeyError would otherwise hide.
+    """
+    m = _IG_POST_PATH_RE.match(urlparse(url).path)
+    pk = _ig_shortcode_to_pk(m.group(0).rsplit("/", 1)[-1]) if m else None
+    cookie = _cookie_header(cookie_file)
+    if not pk:
+        return False, "unsupported url"
+    if not cookie:
+        return False, "no cookies in file"
+    try:
+        resp = requests.get(
+            f"https://i.instagram.com/api/v1/media/{pk}/info/",
+            headers={
+                "X-IG-App-ID": "124024574287414",
+                "X-ASBD-ID": "359341",
+                "X-IG-WWW-Claim": "0",
+                "Origin": "https://www.instagram.com",
+                "Accept": "*/*",
+                "Accept-Language": "en-US",
+                "User-Agent": _IG_APP_UA,
+                "Cookie": cookie,
+            },
+            timeout=15,
+        )
+        data = resp.json()
+    except Exception as e:
+        return False, f"request failed: {str(e)[:100]}"
+    if isinstance(data, dict) and data.get("items"):
+        return True, f"items={len(data['items'])}"
+    if isinstance(data, dict):
+        bits = [f"status={resp.status_code}"]
+        for key in ("title", "description", "message", "error_title", "error_body", "status", "error_type"):
+            if data.get(key):
+                bits.append(f"{key}={str(data[key])[:80]!r}")
+        return False, " ".join(bits)
+    return False, f"status={resp.status_code} non-object"
+
+
+_IG_WEB_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
+
+def validate_instagram_cookies(cookie_data: str) -> tuple[bool, str]:
+    """Check an uploaded Instagram session against both API clients.
+
+    The export may be a browser session (web client) or a phone session
+    (mobile client), so the current-user endpoint is asked with both
+    identities — either answering with a `user` object means the session is
+    alive. One request per identity, only on an explicit upload/check.
+    """
+    cookie = _cookie_header_text(cookie_data)
+    if not cookie:
+        return False, "no instagram cookies in the file"
+    checks = (
+        (
+            "web",
+            "https://www.instagram.com/api/v1/accounts/current_user/",
+            {
+                "X-IG-App-ID": "936619743392459",
+                "X-ASBD-ID": "359341",
+                "X-IG-WWW-Claim": "0",
+                "Origin": "https://www.instagram.com",
+                "Accept": "*/*",
+                "User-Agent": _IG_WEB_UA,
+            },
+        ),
+        (
+            "app",
+            "https://i.instagram.com/api/v1/accounts/current_user/",
+            {
+                "X-IG-App-ID": "124024574287414",
+                "X-ASBD-ID": "359341",
+                "X-IG-WWW-Claim": "0",
+                "Origin": "https://www.instagram.com",
+                "Accept": "*/*",
+                "Accept-Language": "en-US",
+                "User-Agent": _IG_APP_UA,
+            },
+        ),
+    )
+    detail = ""
+    for name, url, headers in checks:
+        try:
+            resp = requests.get(
+                url, headers={**headers, "Cookie": cookie}, timeout=15
+            )
+            payload = resp.json()
+        except Exception as e:
+            detail = f"{name}: {str(e)[:80]}"
+            continue
+        if isinstance(payload, dict) and payload.get("user"):
+            return True, "ok"
+        message = payload.get("message") if isinstance(payload, dict) else ""
+        detail = f"{name}: {resp.status_code} {str(message or '')[:100]}"
+    return False, detail or "session rejected"
+
+
+def validate_instagram_platform() -> tuple[bool, str]:
+    """Validate the next rotated Instagram slot (manual `/checkcookies`)."""
+    path = os.path.join(
+        config.output_folder, f"cookiecheck_instagram_{secrets.token_hex(4)}.txt"
+    )
+    try:
+        if not get_global_cookie_file("instagram", path):
+            return True, "skip (not loaded)"
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                data = f.read()
+        except OSError as e:
+            return False, str(e)[:120]
+        return validate_instagram_cookies(data)
+    finally:
+        if os.path.exists(path):
+            os.remove(path)
+
+
+
+def _ig_share_url(url: str) -> str:
+    """Resolve an Instagram share-sheet link to the post/story it points at.
+
+    Best effort: any failure keeps the original URL, so the download fails
+    exactly as it did before. One redirect request per share link.
+    """
+    if not _IG_SHARE_RE.match(url or ""):
+        return url
+    final = ""
+    try:
+        resp = requests.head(
+            url,
+            headers={"User-Agent": _IG_MOBILE_UA},
+            timeout=10,
+            allow_redirects=True,
+        )
+        final = resp.url or ""
+        resp.close()
+        if resp.status_code >= 400:
+            resp = requests.get(
+                url,
+                headers={"User-Agent": _IG_MOBILE_UA},
+                timeout=10,
+                allow_redirects=True,
+                stream=True,
+            )
+            final = resp.url or ""
+            resp.close()
+    except Exception as e:
+        access_log(f"instagram share link resolve failed: {str(e)[:120]}")
+        return url
+    path = urlparse(final).path
+    if platform_for_url(final) == "instagram" and (
+        _IG_POST_PATH_RE.match(path) or path.startswith("/stories/")
+    ):
+        resolved = canonical_url(final)
+        access_log(f"instagram share link resolved: {url} -> {resolved}")
+        return resolved
+    access_log(f"instagram share link did not resolve to a post: {url} -> {final[:120]}")
+    return url
+
+
+# --- Threads images ---------------------------------------------------------
+# Threads renders posts server-side for link-preview crawlers only; logged-out
+# browsers get a JS login wall. Same trick as the yt-dlp-threads plugin, but
+# for image posts — yt-dlp and gallery-dl both lack Threads support entirely.
+
+_THREADS_CRAWLER_UA = (
+    "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)"
+)
+_THREADS_POST_CODE_RE = re.compile(r"/(?:post|t)/([\w-]+)")
+_THREADS_IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp")
+
+
+def _threads_post_media(
+    html: str, code: str | None = None
+) -> tuple[list[dict], str]:
+    """Media items + post text of a Threads post from its crawler page.
+
+    Each item is {"kind": "photo"|"video", "url"}: carousel items keep their
+    order (a post can mix photos and videos). Largest rendition per item.
+    The target post is selected by shortcode — pages embed many posts.
+    """
+    posts: list[dict] = []
+
+    def collect(obj):
+        if isinstance(obj, dict):
+            if obj.get("code") and (
+                "image_versions2" in obj
+                or "carousel_media" in obj
+                or "video_versions" in obj
+            ):
+                posts.append(obj)
+            for value in obj.values():
+                collect(value)
+        elif isinstance(obj, list):
+            for value in obj:
+                collect(value)
+
+    for block in re.findall(
+        r'<script type="application/json"[^>]*>(.*?)</script>', html, re.DOTALL
+    ):
+        try:
+            collect(json.loads(block))
+        except (ValueError, TypeError):
+            continue
+
+    target = next((p for p in posts if code and p.get("code") == code), None)
+    if target is None:
+        target = next(
+            (
+                p
+                for p in posts
+                if p.get("image_versions2") or p.get("video_versions")
+            ),
+            None,
+        )
+    if target is None:
+        return [], ""
+    media_items = target.get("carousel_media")
+    if not isinstance(media_items, list) or not media_items:
+        media_items = [target]
+
+    items: list[dict] = []
+    seen: set[str] = set()
+
+    def best_url(candidates: list) -> str | None:
+        candidates = [c for c in candidates if isinstance(c, dict) and c.get("url")]
+        if not candidates:
+            return None
+        best = max(
+            candidates, key=lambda c: (c.get("width") or 0) * (c.get("height") or 0)
+        )
+        path = best["url"].split("?")[0]
+        if path in seen:
+            return None
+        seen.add(path)
+        return best["url"]
+
+    for media in media_items:
+        video_url = best_url(media.get("video_versions") or [])
+        if video_url:
+            items.append({"kind": "video", "url": video_url})
+            continue
+        photo_url = best_url((media.get("image_versions2") or {}).get("candidates") or [])
+        if photo_url:
+            items.append({"kind": "photo", "url": photo_url})
+
+    caption = (target.get("caption") or {}).get("text") or target.get(
+        "accessibility_caption"
+    )
+    return items, (caption or "").strip()
+
+
+def _download_threads_items(items: list[dict], out_dir: str, token: int) -> list[str]:
+    """Download parsed items in carousel order. Returns file paths."""
+    headers = {"User-Agent": _THREADS_CRAWLER_UA}
+    files: list[str] = []
+    for i, item in enumerate(items, start=1):
+        url = item["url"]
+        if item["kind"] == "video":
+            ext = ".mp4"
+        else:
+            ext = os.path.splitext(urlparse(url).path)[1].lower()
+            if ext not in _THREADS_IMAGE_EXTS:
+                ext = ".jpg"
+        dest = os.path.join(out_dir, f"{token}_{i}{ext}")
+        try:
+            r = requests.get(
+                url,
+                headers={**headers, "Referer": "https://www.threads.com/"},
+                timeout=120,
+            )
+            r.raise_for_status()
+            with open(dest, "wb") as f:
+                f.write(r.content)
+            files.append(dest)
+        except Exception as e:
+            access_log(f"threads media download failed: {str(e)[:100]}")
+    access_log(f"threads media: {len(files)}/{len(items)} downloaded")
+    return files
+
+
+def _fetch_threads_images(
+    url: str, out_dir: str, token: int
+) -> tuple[list[str], str]:
+    """Download a Threads post's media (single or carousel).
+
+    Returns (paths, post text) — the text becomes the caption.
+    """
+    headers = {"User-Agent": _THREADS_CRAWLER_UA}
+    try:
+        page = requests.get(url, headers=headers, timeout=30)
+        page.raise_for_status()
+    except Exception as e:
+        access_log(f"threads page fetch failed: {str(e)[:120]}")
+        return [], ""
+    m = _THREADS_POST_CODE_RE.search(page.url)
+    items, caption = _threads_post_media(page.text, m.group(1) if m else None)
+    return _download_threads_items(items, out_dir, token), caption
+
+
+def _fetch_threads_carousel(
+    url: str, out_dir: str, token: int
+) -> tuple[list[str], str]:
+    """Download a Threads *carousel* post's media (photos and videos mixed).
+
+    Returns ([], "") for ordinary single-media posts — those go through the
+    regular video/image paths.
+    """
+    headers = {"User-Agent": _THREADS_CRAWLER_UA}
+    try:
+        page = requests.get(url, headers=headers, timeout=30)
+        page.raise_for_status()
+    except Exception as e:
+        access_log(f"threads page fetch failed: {str(e)[:120]}")
+        return [], ""
+    m = _THREADS_POST_CODE_RE.search(page.url)
+    items, caption = _threads_post_media(page.text, m.group(1) if m else None)
+    if len(items) < 2:
+        return [], ""
+    return _download_threads_items(items, out_dir, token), caption
+
+
+def _ig_story_url(url: str) -> str:
+    """Rewrite Instagram story-item links to plain /p/ links.
+
+    The story-tray API yt-dlp uses for /stories/<user>/<id> demands a matching
+    app identity and answers "You need to log in to access this content" even
+    with valid cookies — but a story item is an ordinary media object: its
+    shortcode is just the numeric media id in Instagram's base-64 alphabet,
+    and /p/<code>/ extraction goes through media/<id>/info/, which works fine.
+    Highlight links are left alone — highlight ids are not media ids.
+    """
+    m = _IG_STORY_ITEM_RE.match(url or "")
+    if not m:
+        return url
+    code = encode_base_n(int(m.group(2)), table=_IG_CODE_CHARS)
+    return f"{m.group(1)}/p/{code}/"
+
+
+def _ig_carousel_files(info: dict, files: list[str]) -> list[str]:
+    """Album files for an Instagram carousel playlist, in carousel order.
+
+    yt-dlp downloads the video items (named `{token}_{index}` thanks to the
+    playlist-index outtmpl) and keeps image items in the playlist without
+    formats; their photos are fetched here from the extractor's thumbnails
+    (the largest candidates are the originals).
+    """
+    entries = info.get("entries") or []
+    if len(entries) < 2 or not files:
+        return []
+    out_dir = os.path.dirname(files[0])
+    token = os.path.basename(files[0]).split("_")[0]
+    by_index: dict[int, str] = {}
+    for path in files:
+        tail = os.path.splitext(os.path.basename(path))[0].rsplit("_", 1)[-1]
+        if tail.isdigit():
+            by_index[int(tail)] = path
+    album: list[str] = []
+    for idx, entry in enumerate(entries, start=1):
+        if entry.get("formats"):
+            path = by_index.get(idx)
+            if path:
+                album.append(path)
+            continue
+        thumbs = [t for t in (entry.get("thumbnails") or []) if t.get("url")]
+        if not thumbs:
+            continue
+        best = max(
+            thumbs, key=lambda t: (t.get("width") or 0) * (t.get("height") or 0)
+        )
+        dest = os.path.join(out_dir, f"{token}_{idx}.jpg")
+        try:
+            r = requests.get(best["url"], timeout=60)
+            r.raise_for_status()
+            with open(dest, "wb") as f:
+                f.write(r.content)
+            album.append(dest)
+        except Exception as e:
+            access_log(f"instagram carousel photo failed: {str(e)[:100]}")
+    return album
+
+
+def _promote_post_caption(info: dict) -> None:
+    """Use the post's caption text as the title for Threads/Instagram.
+
+    Threads' plugin caps the title at the first line (72 chars, cut
+    mid-word); Instagram's title is just "Video by <user>". The real post
+    text lives in `description` — that is what people want as the caption.
+    """
+    full = info.get("description")
+    if not full:
+        return
+    info["title"] = full
+    for download in info.get("requested_downloads") or []:
+        download["title"] = full
+
+
+def _is_partial_download(name: str) -> bool:
+    """True for yt-dlp work files that must never be delivered.
+
+    A `.part` file is an in-progress download: yt-dlp leaves it behind when
+    it aborts a stream (a download resumed past `max_filesize` is aborted on
+    the retry even though the first attempt was nearly complete) and then
+    still returns the info dict normally. `.ytdl` is the fragment state and
+    `.temp.`/`.fs.mp4` are merger/remux scratch files.
+    """
+    lowered = name.lower()
+    return (
+        lowered.endswith((".part", ".ytdl"))
+        or ".temp." in lowered
+        or lowered.endswith(".fs.mp4")
+    )
+
+
+def _fetch_media_files(
+    url: str,
+    on_progress=None,
+    on_route=None,
+    on_stage=None,
+    max_height: int | None = None,
+    audio: bool = False,
+) -> tuple[list[str], dict | None, str]:
+    """Download `url` into the output folder. Returns (paths, info, route).
+
+    `audio=True` downloads the soundtrack only (best audio → mp3 with tags)
+    instead of a video — the inline "Audio only" result starts this way.
+    """
+    if yamusic_album_id(url):
+        # albums are a PM-only feature: guest/inline delivery is one message
+        # per query, so an album cannot be delivered there
+        raise DownloadError("yamusic-album-pm-only")
+    if yamusic_track_id(url):
+        path, info = _fetch_yamusic_track(url, config.output_folder)
+        return [path], info, "direct"
+    url = _ig_story_url(_ig_share_url(url))
+    is_instagram = platform_for_url(url) == "instagram"
+    token = round(time.time() * 1000)
+    # Guest/inline jobs are capped at guest_maxsize; pass that to the format
+    # selector too, or it picks a pair whose total exceeds the cap and yt-dlp
+    # aborts the stream halfway through.
+    max_size = min(max_filesize, guest_maxsize)
+    ydl_opts = _build_ydl_opts(
+        token,
+        "ba/b"
+        if audio
+        else functools.partial(
+            _select_format, max_height=max_height, max_size=max_size
+        ),
+        max_size,
+        audio=audio,
+        on_stage=on_stage,
+    )
+    if on_progress or on_stage:
+        phases: dict[str, tuple[int, int]] = {}
+
+        def _hook(d):
+            status = d.get("status")
+            if status == "downloading" and on_progress:
+                # aggregate across phases (video and audio come separately)
+                fname = d.get("filename") or d.get("tmpfilename") or "part"
+                total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
+                phases[fname] = (d.get("downloaded_bytes") or 0, total)
+                done_all = sum(v[0] for v in phases.values())
+                total_all = sum(v[1] for v in phases.values())
+                if not total_all:
+                    return
+                perc = min(100, int(done_all * 100 / total_all))
+                moon, bar = _moon_bar(perc)
+                on_progress(
+                    perc, moon, bar, (d.get("info_dict") or {}).get("title") or ""
+                )
+            elif status == "started" and d.get("postprocessor") and on_stage:
+                on_stage("merging")
+
+        ydl_opts["progress_hooks"] = [_hook]
+    # Public Instagram posts extract anonymously; its burner sessions are a
+    # fallback only. Authenticated automated calls get the account flagged
+    # ("we suspect automatic behaviour"), so try without cookies first.
+    cookie_file = None
+    cookie_copies: list[str] = []
+    if not is_instagram:
+        cookie_file = _cookie_for(url, "tunnel")
+        if cookie_file:
+            ydl_opts["cookiefile"] = cookie_file
+    try:
+        chain = _proxy_chain()
+        info = None
+        used_route = "direct"
+        last_err: Exception | None = None
+        tried_app_api = False
+        for idx, proxy in enumerate(chain):
+            if on_route:
+                try:
+                    on_route(idx, proxy)
+                except Exception:
+                    pass
+            retried_with_cookies = False
+            while True:
+                try:
+                    opts = dict(ydl_opts)
+                    if proxy:
+                        opts["proxy"] = proxy
+                    with yt_dlp.YoutubeDL(opts) as ydl:
+                        info = ydl.extract_info(url, download=True)
+                    used_route = _route_name(proxy)
+                    last_err = None
+                    break
+                except Exception as e:
+                    last_err = e
+                    if is_instagram:
+                        if (
+                            not retried_with_cookies
+                            and not opts.get("cookiefile")
+                            and _is_auth_error(e)
+                        ):
+                            # anonymous extraction is blocked — only now touch
+                            # the burner cookies (public posts need none)
+                            retried_with_cookies = True
+                            cookie_file = _cookie_for(url, "tunnel")
+                            if cookie_file:
+                                access_log(
+                                    "instagram anonymous extraction failed — "
+                                    "retrying with cookies"
+                                )
+                                web_cookie = _cookie_copy(cookie_file, "web")
+                                if web_cookie != cookie_file:
+                                    cookie_copies.append(web_cookie)
+                                ydl_opts["cookiefile"] = web_cookie
+                                for leftover in os.listdir(config.output_folder):
+                                    if leftover.startswith(str(token)):
+                                        os.remove(
+                                            os.path.join(config.output_folder, leftover)
+                                        )
+                                continue
+                        if (
+                            opts.get("cookiefile")
+                            and _is_ig_cookie_probe_error(e)
+                        ):
+                            if not tried_app_api:
+                                # the stored session is an app session: the
+                                # web media-info call rejects it, the mobile
+                                # API may accept it — probe it first so the
+                                # log says *why* if it fails too (a dead
+                                # session makes yt-dlp crash on `items`)
+                                tried_app_api = True
+                                ok, summary = (
+                                    _ig_app_probe(url, cookie_file)
+                                    if cookie_file
+                                    else (False, "no cookie file")
+                                )
+                                access_log(
+                                    f"instagram app API probe ({'ok' if ok else 'fail'}): "
+                                    f"{summary}"
+                                )
+                                _use_ig_app_api(ydl_opts)
+                                app_cookie = (
+                                    _cookie_copy(cookie_file, "app")
+                                    if cookie_file
+                                    else None
+                                )
+                                if app_cookie and app_cookie != cookie_file:
+                                    cookie_copies.append(app_cookie)
+                                if app_cookie:
+                                    ydl_opts["cookiefile"] = app_cookie
+                                access_log(
+                                    "instagram web API rejected the cookies — "
+                                    "retrying with the app API"
+                                )
+                                for leftover in os.listdir(config.output_folder):
+                                    if leftover.startswith(str(token)):
+                                        os.remove(
+                                            os.path.join(config.output_folder, leftover)
+                                        )
+                                continue
+                            access_log(
+                                "instagram rejected the cookies on both APIs — "
+                                "retrying without cookies"
+                            )
+                            _use_ig_web_api(ydl_opts)
+                            ydl_opts.pop("cookiefile", None)
+                            for leftover in os.listdir(config.output_folder):
+                                if leftover.startswith(str(token)):
+                                    os.remove(
+                                        os.path.join(config.output_folder, leftover)
+                                    )
+                            continue
+                        if tried_app_api and opts.get("cookiefile"):
+                            # the app API answered (dead session / login wall):
+                            # restore the web extractor and go anonymous
+                            access_log(
+                                f"instagram app API attempt failed: {str(e)[:100]}"
+                            )
+                            _use_ig_web_api(ydl_opts)
+                            ydl_opts.pop("cookiefile", None)
+                            for leftover in os.listdir(config.output_folder):
+                                if leftover.startswith(str(token)):
+                                    os.remove(
+                                        os.path.join(config.output_folder, leftover)
+                                    )
+                            continue
+                    break
+
+            if last_err is None:
+                break
+            if not _is_auth_error(last_err):
+                raise last_err
+            access_log(
+                f"attempt via {proxy or 'direct'} failed: {str(last_err)[:100]}"
+            )
+            for leftover in os.listdir(config.output_folder):
+                if leftover.startswith(str(token)):
+                    os.remove(os.path.join(config.output_folder, leftover))
+        if last_err is not None:
+            raise last_err
+        if info and platform_for_url(url) in ("threads", "instagram"):
+            _promote_post_caption(info)
+        files = [
+            os.path.join(config.output_folder, name)
+            for name in os.listdir(config.output_folder)
+            if name.startswith(str(token)) and not _is_partial_download(name)
+        ]
+        return files, info, used_route
+    finally:
+        for path in [cookie_file, *cookie_copies]:
+            if path and os.path.exists(path):
+                os.remove(path)
+
+
+def _is_no_video_error(e: Exception) -> bool:
+    err = str(e).lower()
+    return any(
+        p in err
+        for p in (
+            "no video could be found",
+            "there is no video",
+            "no video formats found",
+            "no video found",
+            "no downloadable video",
+        )
+    )
+

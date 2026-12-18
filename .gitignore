@@ -1,0 +1,21 @@
+outputs
+__pycache__
+.pytest_cache/
+config.py
+test.json
+venv
+.DS_Store
+db.db
+data/
+.env
+*.db-journal
+*.db-wal
+*.db-shm
+
+# secrets must never be committed (WireGuard keys, cookies, certs)
+*.key
+*.pem
+*.age
+wg-proxy/*.conf
+*cookies*.txt
+*qr.png

@@ -1,0 +1,110 @@
+services:
+  bot:
+    # Built from source — all deps are prebuilt wheels, the build takes
+    # ~10-15 minutes and mostly downloads.
+    build: .
+    # Non-root user (security). BOT_UID/BOT_GID in .env must match the owner
+    # of ./data and config.py on the host (e.g. the "ubuntu" user).
+    user: "${BOT_UID:-1000}:${BOT_GID:-1000}"
+    # Supplementary group of the local telegram-bot-api container (gid 101):
+    # uploaded cookie files are readable via this group.
+    group_add:
+      - "${BOT_API_GID:-101}"
+    restart: unless-stopped
+    init: true
+    # Rootfs is immutable; only the data volume and the disk-backed /tmp are
+    # writable. Big downloads (up to 2 GB) must not live in a RAM tmpfs.
+    read_only: true
+    tmpfs:
+      - /run:size=64m
+    mem_limit: 6g
+    pids_limit: 512
+    security_opt:
+      - "no-new-privileges:true"
+    cap_drop:
+      - ALL
+    depends_on:
+      - bgutil-provider
+    volumes:
+      - ./config.py:/app/config.py:ro
+      - ./data:/app/data
+      # Disk-backed temp for /tmp/tg-dl downloads and ffmpeg work. The host
+      # directory must be owned by BOT_UID:BOT_GID (0700).
+      - ./data/tmp:/tmp
+      # Shared with the optional local Bot API server below. In --local mode
+      # getFile returns paths under /var/lib/telegram-bot-api, which the bot
+      # reads here as /app/data/bot-api.
+      - bot-api-data:/app/data/bot-api:ro
+
+  # PO token provider for YouTube (mints proof-of-origin tokens for yt-dlp,
+  # needed to survive YouTube's bot checks from datacenter IPs). Internal
+  # network only — the service is unauthenticated and must never be exposed.
+  bgutil-provider:
+    image: brainicism/bgutil-ytdlp-pot-provider
+    init: true
+    restart: unless-stopped
+    security_opt:
+      - "no-new-privileges:true"
+    cap_drop:
+      - ALL
+
+  # Optional local Telegram Bot API server (2GB uploads). Enable with:
+  #   docker compose --profile local-api up -d --build
+  # Put TELEGRAM_API_ID and TELEGRAM_API_HASH in .env first (see README),
+  # and set api_base_url/max_filesize in config.py.
+  # Internal network only — do not publish its port.
+  telegram-bot-api:
+    profiles: ["local-api"]
+    image: aiogram/telegram-bot-api:latest
+    restart: unless-stopped
+    environment:
+      TELEGRAM_API_ID: "${TELEGRAM_API_ID:-}"
+      TELEGRAM_API_HASH: "${TELEGRAM_API_HASH:-}"
+      TELEGRAM_LOCAL: "1"
+    volumes:
+      - bot-api-data:/var/lib/telegram-bot-api
+
+  # Optional WireGuard-backed SOCKS5 exits for YouTube bot-check retries.
+  # Enable with: docker compose --profile wg up -d
+  # Configs (with private keys) live in ./data/wg/*.conf — never commit them.
+  wg-relay-1:
+    profiles: ["wg"]
+    build: ./wg-proxy
+    restart: unless-stopped
+    security_opt:
+      - "no-new-privileges:true"
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_ADMIN
+    volumes:
+      - ./data/wg/relay-1.conf:/etc/wireguard/wg0.conf:ro
+
+  wg-relay-2:
+    profiles: ["wg"]
+    build: ./wg-proxy
+    restart: unless-stopped
+    security_opt:
+      - "no-new-privileges:true"
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_ADMIN
+    volumes:
+      - ./data/wg/relay-2.conf:/etc/wireguard/wg0.conf:ro
+
+  wg-proxy:
+    profiles: ["wg"]
+    build: ./wg-proxy
+    restart: unless-stopped
+    security_opt:
+      - "no-new-privileges:true"
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_ADMIN
+    volumes:
+      - ./data/wg/home.conf:/etc/wireguard/wg0.conf:ro
+
+volumes:
+  bot-api-data:
