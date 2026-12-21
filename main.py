@@ -30,8 +30,12 @@ from media import (
     _cookie_for,
     _cookie_copy,
     _fetch_media_files,
+    _download_threads_items,
     _fetch_threads_carousel,
+    _fetch_threads_graphql_media,
     _fetch_threads_images,
+    _threads_cookie_header,
+    _threads_quote_unavailable_at,
     _fetch_yamusic_album,
     _fetch_yamusic_track,
     _ig_carousel_files,
@@ -42,6 +46,7 @@ from media import (
     _ig_story_url,
     _is_auth_error,
     _is_no_video_error,
+    _is_text_only_post_error,
     _is_partial_download,
     _is_transient_error,
     _moon_bar,
@@ -1369,6 +1374,12 @@ def _download_error_message(e: Exception | str, lang: str | None = None) -> str:
         return t("err_yt_ratelimit", lang=lang)
     if "isn't available to everyone" in err or "certain audiences" in err:
         return t("err_restricted", lang=lang)
+    if "threads-quoted-post-needs-cookies" in err:
+        return t("err_threads_quoted_needs_cookies", lang=lang)
+    if "threads-quoted-post-unavailable" in err:
+        return t("err_threads_quoted_unavailable", lang=lang)
+    if "text-only or unsupported" in err:
+        return t("err_text_only_post", lang=lang)
     if "log in to access" in err or "need to log in" in err:
         return t("err_login_required", lang=lang)
     if "requiring login" in err or "login required" in err or "rate-limit reached" in err:
@@ -1649,10 +1660,27 @@ def _perform_download(
         carousel_title = ""
         if not image and platform_for_url(url) == "threads":
             carousel_files, carousel_title = _fetch_threads_carousel(
-                url, config.output_folder, video_title
+                url, config.output_folder, video_title, cookie_file=cookie_file
             )
             if carousel_files:
                 image = True
+        if (
+            not image
+            and not audio
+            and platform_for_url(url) == "threads"
+            and cookie_file
+            and _threads_quote_unavailable_at(url, cookie_file)
+        ):
+            # The crawler page hides login-only quoted attachments; ask the
+            # web GraphQL API with the user's session cookies.
+            items, caption_title = _fetch_threads_graphql_media(url, cookie_file)
+            if items:
+                fallback_files = _download_threads_items(
+                    items, config.output_folder, video_title
+                )
+                if fallback_files:
+                    _finish_album(fallback_files, caption_title)
+                    return
         if image:
             downloaded_files = carousel_files
             caption_title = carousel_title
@@ -1965,13 +1993,39 @@ def _perform_download(
             route=_route_name(ydl_opts.get("proxy")),
             chat_id=message.chat.id,
         )
+        if (
+            platform_for_url(url) == "threads"
+            and _threads_quote_unavailable_at(url, cookie_file)
+        ):
+            key = (
+                "err_threads_quoted_unavailable"
+                if _threads_cookie_header(cookie_file)
+                else "err_threads_quoted_needs_cookies"
+            )
+            text = t(key)
+        else:
+            text = t("no_media_found")
         bot.edit_message_text(
-            t("no_media_found"),
+            text,
             message.chat.id,
             msg.message_id,
         )
     except (DownloadError, ExtractorError, subprocess.CalledProcessError) as e:
-        if not image and _is_no_video_error(e):
+        if (
+            platform_for_url(url) == "threads"
+            and _is_text_only_post_error(e)
+            and _threads_quote_unavailable_at(url, cookie_file)
+        ):
+            e = DownloadError(
+                "threads-quoted-post-unavailable"
+                if _threads_cookie_header(cookie_file)
+                else "threads-quoted-post-needs-cookies"
+            )
+        if (
+            not image
+            and _is_no_video_error(e)
+            and not _is_text_only_post_error(e)
+        ):
             # photo post (e.g. Instagram carousel): retry via gallery-dl
             access_log(f"no video in post, retrying as images (PM): {url}")
             try:
@@ -2980,7 +3034,9 @@ def _fetch_images(
     token = token or round(time.time() * 1000)
     if platform_for_url(url) == "threads":
         # no gallery-dl extractor for Threads — scrape the crawler page JSON
-        files, caption = _fetch_threads_images(url, config.output_folder, token)
+        files, caption = _fetch_threads_images(
+            url, config.output_folder, token, cookie_file=cookie_file
+        )
         if files:
             return files, caption
     own_cookie = cookie_file is None
@@ -3467,13 +3523,36 @@ def _run_job(
             if not audio_mode and platform_for_url(url) == "threads":
                 # a Threads carousel can mix photos and videos — deliver the
                 # whole thing as one album instead of the plugin's single video
+                token = round(time.time() * 1000)
                 carousel_files, carousel_caption = _fetch_threads_carousel(
-                    url, config.output_folder, round(time.time() * 1000)
+                    url, config.output_folder, token
                 )
                 if carousel_files:
                     kind = "photo"
                     files = carousel_files
                     info = {"title": carousel_caption} if carousel_caption else None
+                elif _threads_quote_unavailable_at(url):
+                    # Login-only quoted attachments are absent from the
+                    # crawler page; try the authenticated web GraphQL API.
+                    items, caption_title = _fetch_threads_graphql_media(url)
+                    if items:
+                        fallback_files = _download_threads_items(
+                            items, config.output_folder, token
+                        )
+                        if fallback_files:
+                            files = fallback_files
+                            if (
+                                len(fallback_files) == 1
+                                and _is_video_file(fallback_files[0])
+                            ):
+                                kind = "video"
+                            else:
+                                kind = "photo"
+                            info = (
+                                {"title": caption_title}
+                                if caption_title
+                                else None
+                            )
             if not files and not photo_only:
                 try:
 
@@ -3495,7 +3574,7 @@ def _run_job(
                         or info.get("entries") is not None
                     )
                 except Exception as e:
-                    if not _is_no_video_error(e):
+                    if not _is_no_video_error(e) or _is_text_only_post_error(e):
                         raise
                     # photo post (e.g. an Instagram carousel): fall back to images
                     access_log(f"no video in post, fetching images: {url}")
@@ -4407,7 +4486,7 @@ def handle_cookie(message):
                     t(
                         "cookie_line_fail",
                         platform=platform,
-                        detail=escape(detail[:120]),
+                        detail=escape(detail[:220]),
                     )
                     + suffix
                 )

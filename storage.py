@@ -365,6 +365,39 @@ def platform_for_url(url: str) -> str | None:
     return None
 
 
+def normalize_cookie_expiries(cookie_data: str) -> str:
+    """Convert Chromium/WebView microsecond expiry stamps to Unix seconds.
+
+    YTDLnis exports WebView cookies with `expires` copied from Chromium's
+    internal clock (microseconds since 1601) instead of Netscape's Unix
+    seconds. Python's cookiejar tolerates the huge values, but normalizing
+    keeps stored cookie files portable across download tools.
+    """
+    out: list[str] = []
+    for line in cookie_data.splitlines():
+        prefix = ""
+        body = line
+        if body.startswith("#HttpOnly_"):
+            prefix = "#HttpOnly_"
+            body = body[len(prefix):]
+        elif not body.strip() or body.startswith("#"):
+            out.append(line)
+            continue
+        parts = body.split("\t")
+        if len(parts) >= 7:
+            try:
+                expires = int(parts[4])
+            except ValueError:
+                expires = None
+            if expires is not None and expires > 10**12:
+                unix = expires // 1_000_000 - 11_644_473_600
+                parts[4] = str(max(unix, 0))
+                out.append(prefix + "\t".join(parts))
+                continue
+        out.append(line)
+    return "\n".join(out)
+
+
 def group_cookies_by_platform(cookie_data: str) -> dict[str, str]:
     """Split a Netscape cookies.txt into per-platform cookie files.
 
@@ -372,6 +405,7 @@ def group_cookies_by_platform(cookie_data: str) -> dict[str, str]:
     are real cookies (auth ones, usually) and must be kept, only true comments
     are dropped.
     """
+    cookie_data = normalize_cookie_expiries(cookie_data)
     headers: list[str] = []
     groups: dict[str, list[str]] = {}
     for line in cookie_data.splitlines():
@@ -585,7 +619,7 @@ def decrypt_cookie(encrypted_data: str) -> str:
 
 
 def filter_cookies_by_domain(cookie_data: str) -> str:
-    lines = cookie_data.split("\n")
+    lines = normalize_cookie_expiries(cookie_data).split("\n")
     filtered_lines = []
 
     all_allowed = set(allowed_domains)

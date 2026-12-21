@@ -142,6 +142,19 @@ STRINGS: dict[str, dict[str, str]] = {
             "cookies may need updating."
         ),
         "err_no_video": "No video found in this post. For images use /image <link>.",
+        "err_text_only_post": (
+            "This post has no photo or video to download — it's text-only "
+            "or uses an unsupported attachment."
+        ),
+        "err_threads_quoted_unavailable": (
+            "The video is in a quoted post that is unavailable — the original "
+            "was deleted, is private, or is not visible to this session."
+        ),
+        "err_threads_quoted_needs_cookies": (
+            "The video is in a quoted post hidden from anonymous requests. "
+            "If you can see it in your account, upload Threads cookies via "
+            "/cookies (in private chat with the bot) and send the link again."
+        ),
         "err_unavailable": (
             "This content is unavailable (removed, region-locked or hidden)."
         ),
@@ -521,6 +534,19 @@ STRINGS: dict[str, dict[str, str]] = {
         ),
         "err_no_video": (
             "В посте нет видео. Для картинок используйте /image <ссылка>."
+        ),
+        "err_text_only_post": (
+            "В этом посте нет фото или видео — это текст или "
+            "неподдерживаемое вложение."
+        ),
+        "err_threads_quoted_unavailable": (
+            "Видео находится в цитируемом посте, который сейчас недоступен — "
+            "оригинал удалён, скрыт или не виден этой сессии."
+        ),
+        "err_threads_quoted_needs_cookies": (
+            "Видео находится в цитируемом посте, скрытом от анонимных "
+            "запросов. Если оно видно вам в аккаунте — загрузите Threads "
+            "cookies через /cookies в личке с ботом и отправьте ссылку снова."
         ),
         "err_unavailable": (
             "Контент недоступен (удалён, ограничен по региону или скрыт)."

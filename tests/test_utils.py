@@ -643,45 +643,329 @@ def test_ig_app_probe_reports_session_and_gate(monkeypatch, tmp_path):
 
 
 def test_validate_instagram_cookies_accepts_either_client(monkeypatch):
+    monkeypatch.setattr(media, "fallback_proxy_url", None)
+    monkeypatch.setattr(media, "relay_proxy_urls", [])
     data = (
         "# Netscape HTTP Cookie File\n"
         ".instagram.com\tTRUE\t/\tTRUE\t0\tsessionid\tabc\n"
     )
 
     class Response:
-        status_code = 401
-
-        def __init__(self, payload):
+        def __init__(self, status, payload, text=""):
+            self.status_code = status
             self.payload = payload
+            self.text = text
+            self.headers = {}
 
         def json(self):
             return self.payload
 
-    responses = [Response({"message": "Please wait"}), Response({"user": {"pk": "1"}})]
+    responses = [
+        Response(401, {"message": "Please wait"}),
+        Response(200, {"user": {"pk": "1"}}),
+    ]
     urls = []
 
-    def fake_get(url, headers=None, timeout=None):
+    def fake_get(url, headers=None, timeout=None, allow_redirects=None, proxies=None):
         urls.append(url)
         return responses.pop(0)
 
     monkeypatch.setattr(media.requests, "get", fake_get)
     ok, detail = media.validate_instagram_cookies(data)
     assert ok and detail == "ok"
-    assert urls[0].startswith("https://www.instagram.com/")
+    assert urls[0] == "https://www.instagram.com/"
     assert urls[1].startswith("https://i.instagram.com/")
 
     monkeypatch.setattr(
         media.requests, "get",
         lambda *a, **k: Response(
-            {"message": "We're sorry, but something went wrong."}
+            200, {"message": "We're sorry, but something went wrong."}
         ),
     )
     ok, detail = media.validate_instagram_cookies(data)
     assert not ok
     assert "We're sorry" in detail
+    assert "no fb_dtsg" in detail
 
     ok, detail = media.validate_instagram_cookies(".example.com\tTRUE\t/\tTRUE\t0\tx\ty\n")
     assert not ok and "no instagram cookies" in detail
+
+
+def test_validate_instagram_cookies_web_start_page_token(monkeypatch):
+    monkeypatch.setattr(media, "fallback_proxy_url", None)
+    monkeypatch.setattr(media, "relay_proxy_urls", [])
+    data = (
+        "# Netscape HTTP Cookie File\n"
+        ".instagram.com\tTRUE\t/\tTRUE\t0\tsessionid\tabc\n"
+    )
+    calls = []
+
+    class Response:
+        status_code = 200
+        headers = {}
+        text = '<script>"DTSGInitialData",[],{"token":"tok"}</script>'
+
+        def json(self):
+            return {}
+
+    def fake_get(url, headers=None, timeout=None, allow_redirects=None, proxies=None):
+        calls.append((url, headers, allow_redirects))
+        return Response()
+
+    monkeypatch.setattr(media.requests, "get", fake_get)
+    ok, detail = media.validate_instagram_cookies(data)
+    assert ok and detail == "ok"
+    assert len(calls) == 1
+    url, headers, allow_redirects = calls[0]
+    assert url == "https://www.instagram.com/"
+    assert allow_redirects is False
+    assert headers["Accept"].startswith("text/html")
+    assert headers["Sec-Fetch-Dest"] == "document"
+
+
+def test_validate_instagram_cookies_reports_both_clients(monkeypatch):
+    monkeypatch.setattr(media, "fallback_proxy_url", None)
+    monkeypatch.setattr(media, "relay_proxy_urls", [])
+    data = (
+        "# Netscape HTTP Cookie File\n"
+        ".instagram.com\tTRUE\t/\tTRUE\t0\tsessionid\tabc\n"
+        ".instagram.com\tTRUE\t/\tTRUE\t0\tcsrftoken\ttok123\n"
+    )
+
+    class Response:
+        def __init__(self, status, payload):
+            self.status_code = status
+            self.payload = payload
+            self.headers = {}
+            self.text = ""
+
+        def json(self):
+            return self.payload
+
+    def fake_get(url, headers=None, timeout=None, allow_redirects=None, proxies=None):
+        if "i.instagram.com" in url:
+            return Response(
+                200, {"message": "We're sorry, but something went wrong."}
+            )
+        return Response(401, {"message": "Please wait a few minutes."})
+
+    monkeypatch.setattr(media.requests, "get", fake_get)
+    ok, detail = media.validate_instagram_cookies(data)
+    assert not ok
+    assert "web: 401 Please wait" in detail
+    assert "app: 200 We're sorry" in detail
+
+
+def test_validate_instagram_cookies_uses_home_first_with_csrf(monkeypatch):
+    monkeypatch.setattr(media, "fallback_proxy_url", "socks5h://home:1080")
+    monkeypatch.setattr(media, "relay_proxy_urls", [])
+    data = (
+        "# Netscape HTTP Cookie File\n"
+        ".instagram.com\tTRUE\t/\tTRUE\t0\tsessionid\tabc\n"
+        ".instagram.com\tTRUE\t/\tTRUE\t0\tcsrftoken\ttok123\n"
+    )
+    calls = []
+
+    class Response:
+        status_code = 200
+        headers = {}
+        text = '<script>"DTSGInitialData",[],{"token":"tok"}</script>'
+
+        def json(self):
+            return {}
+
+    def fake_get(url, headers=None, timeout=None, allow_redirects=None, proxies=None):
+        calls.append(
+            {
+                "url": url,
+                "headers": headers,
+                "proxies": proxies,
+                "allow_redirects": allow_redirects,
+            }
+        )
+        return Response()
+
+    monkeypatch.setattr(media.requests, "get", fake_get)
+    ok, detail = media.validate_instagram_cookies(data)
+    assert ok and detail == "ok"
+    # proxies are preferred over direct; home succeeds on the first request
+    assert len(calls) == 1
+    proxy = {"http": "socks5h://home:1080", "https": "socks5h://home:1080"}
+    assert calls[0]["proxies"] == proxy
+    assert calls[0]["url"] == "https://www.instagram.com/"
+    assert calls[0]["allow_redirects"] is False
+    assert calls[0]["headers"]["X-CSRFToken"] == "tok123"
+    assert calls[0]["headers"]["X-Requested-With"] == "XMLHttpRequest"
+    assert "sessionid=abc" in calls[0]["headers"]["Cookie"]
+
+
+def test_validate_instagram_cookies_tries_relay_before_home(monkeypatch):
+    monkeypatch.setattr(media, "relay_proxy_urls", ["socks5h://relay:1080"])
+    monkeypatch.setattr(media, "fallback_proxy_url", "socks5h://home:1080")
+    data = (
+        "# Netscape HTTP Cookie File\n"
+        ".instagram.com\tTRUE\t/\tTRUE\t0\tsessionid\tabc\n"
+    )
+    calls = []
+
+    class Response:
+        status_code = 200
+        headers = {}
+        text = '<script>"DTSGInitialData",[],{"token":"tok"}</script>'
+
+        def json(self):
+            return {}
+
+    def fake_get(url, headers=None, timeout=None, allow_redirects=None, proxies=None):
+        calls.append((url, proxies))
+        return Response()
+
+    monkeypatch.setattr(media.requests, "get", fake_get)
+    ok, detail = media.validate_instagram_cookies(data)
+    assert ok and detail == "ok"
+    # relay is tried before home and direct; it succeeds on the first request
+    assert len(calls) == 1
+    assert calls[0] == (
+        "https://www.instagram.com/",
+        {"http": "socks5h://relay:1080", "https": "socks5h://relay:1080"},
+    )
+
+
+def test_validate_instagram_cookies_reports_sessionid_rejected(monkeypatch):
+    monkeypatch.setattr(media, "fallback_proxy_url", None)
+    monkeypatch.setattr(media, "relay_proxy_urls", [])
+    data = (
+        "# Netscape HTTP Cookie File\n"
+        ".instagram.com\tTRUE\t/\tTRUE\t0\tsessionid\tabc\n"
+    )
+
+    class Response:
+        def __init__(self, status, headers=None, payload=None):
+            self.status_code = status
+            self.headers = headers or {}
+            self.payload = payload or {}
+            self.text = ""
+
+        def json(self):
+            return self.payload
+
+    def fake_get(url, headers=None, timeout=None, allow_redirects=None, proxies=None):
+        if "i.instagram.com" in url:
+            return Response(
+                200, payload={"message": "We're sorry, but something went wrong."}
+            )
+        return Response(
+            302,
+            headers={
+                "Location": "https://www.instagram.com/",
+                "Set-Cookie": "sessionid=deleted; expires=Thu, 01-Jan-1970 00:00:01 GMT",
+            },
+        )
+
+    monkeypatch.setattr(media.requests, "get", fake_get)
+    ok, detail = media.validate_instagram_cookies(data)
+    assert not ok
+    assert "web: 302 sessionid rejected" in detail
+    assert "app: 200 We're sorry" in detail
+
+
+def test_validate_instagram_cookies_skips_direct_after_proxy_verdict(monkeypatch):
+    monkeypatch.setattr(media, "fallback_proxy_url", "socks5h://home:1080")
+    monkeypatch.setattr(media, "relay_proxy_urls", [])
+    data = (
+        "# Netscape HTTP Cookie File\n"
+        ".instagram.com\tTRUE\t/\tTRUE\t0\tsessionid\tabc\n"
+    )
+    calls = []
+
+    class Response:
+        def __init__(self, status, headers=None, payload=None):
+            self.status_code = status
+            self.headers = headers or {}
+            self.payload = payload or {}
+            self.text = ""
+
+        def json(self):
+            return self.payload
+
+    def fake_get(url, headers=None, timeout=None, allow_redirects=None, proxies=None):
+        calls.append((url, proxies))
+        if "i.instagram.com" in url:
+            return Response(
+                200, payload={"message": "We're sorry, but something went wrong."}
+            )
+        return Response(
+            302,
+            headers={
+                "Location": "https://www.instagram.com/",
+                "Set-Cookie": "sessionid=deleted; expires=Thu, 01-Jan-1970 00:00:01 GMT",
+            },
+        )
+
+    monkeypatch.setattr(media.requests, "get", fake_get)
+    ok, detail = media.validate_instagram_cookies(data)
+    assert not ok
+    assert "via home: web: 302 sessionid rejected" in detail
+    assert " | " not in detail  # direct VPS route was not probed
+    assert len(calls) == 2
+    assert all(proxies for _, proxies in calls)
+
+
+def test_validate_instagram_cookies_falls_back_to_direct_on_proxy_error(monkeypatch):
+    monkeypatch.setattr(media, "fallback_proxy_url", "socks5h://home:1080")
+    monkeypatch.setattr(media, "relay_proxy_urls", [])
+    data = (
+        "# Netscape HTTP Cookie File\n"
+        ".instagram.com\tTRUE\t/\tTRUE\t0\tsessionid\tabc\n"
+    )
+    calls = []
+
+    class Response:
+        status_code = 200
+        headers = {}
+        text = '<script>"DTSGInitialData",[],{"token":"tok"}</script>'
+
+        def json(self):
+            return {}
+
+    def fake_get(url, headers=None, timeout=None, allow_redirects=None, proxies=None):
+        calls.append(proxies)
+        if proxies:
+            raise media.requests.ConnectionError("proxy down")
+        return Response()
+
+    monkeypatch.setattr(media.requests, "get", fake_get)
+    ok, detail = media.validate_instagram_cookies(data)
+    assert ok and detail == "ok"
+    assert calls[0] and calls[1] and calls[2] is None
+
+
+def test_ig_http_get_prefers_curl_cffi_impersonation(monkeypatch):
+    calls = []
+
+    class FakeCffiRequests:
+        @staticmethod
+        def get(url, **kwargs):
+            calls.append((url, kwargs))
+            return "response"
+
+    monkeypatch.setattr(media, "cffi_requests", FakeCffiRequests)
+    monkeypatch.setattr(media, "impersonate_target", "chrome")
+    out = media._ig_http_get(
+        "https://www.instagram.com/",
+        headers={"A": "b"},
+        allow_redirects=False,
+        proxy="socks5h://home:1080",
+    )
+    assert out == "response"
+    url, kwargs = calls[0]
+    assert url == "https://www.instagram.com/"
+    assert kwargs["impersonate"] == "chrome"
+    assert kwargs["allow_redirects"] is False
+    assert kwargs["proxies"] == {
+        "http": "socks5h://home:1080",
+        "https": "socks5h://home:1080",
+    }
 
 
 def test_fetch_media_files_instagram_starts_without_cookies(m, monkeypatch, tmp_path):

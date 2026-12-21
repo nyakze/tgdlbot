@@ -4,6 +4,8 @@ yt-dlp[default,curl-cffi]
 yt-dlp-threads
 pyTelegramBotAPI
 requests
+# SOCKS5 proxy support for requests (optional retry proxies)
+PySocks
 cryptography
 gallery-dl
 bgutil-ytdlp-pot-provider

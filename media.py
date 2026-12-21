@@ -15,6 +15,10 @@ from urllib.parse import urlparse
 
 import requests
 import yt_dlp
+try:
+    from curl_cffi import requests as cffi_requests
+except ImportError:  # curl_cffi is installed with yt-dlp[curl-cffi]
+    cffi_requests = None
 from yt_dlp.utils import DownloadCancelled, DownloadError, encode_base_n
 
 try:
@@ -928,17 +932,19 @@ def _cookie_copy(path: str, suffix: str) -> str:
         return path
 
 
-def _cookie_header(path: str) -> str:
-    """`Cookie:` header value from a Netscape file (instagram host only)."""
+def _cookie_header(path: str, domains: tuple[str, ...] = ("instagram.com",)) -> str:
+    """`Cookie:` header value from a Netscape file for the given host domains."""
     try:
         with open(path, encoding="utf-8", errors="replace") as f:
-            return _cookie_header_text(f.read())
+            return _cookie_header_text(f.read(), domains)
     except OSError:
         return ""
 
 
-def _cookie_header_text(data: str) -> str:
-    """`Cookie:` header value from Netscape text (instagram host only)."""
+def _cookie_header_text(
+    data: str, domains: tuple[str, ...] = ("instagram.com",)
+) -> str:
+    """`Cookie:` header value from Netscape text for the given host domains."""
     pairs: list[str] = []
     for line in (data or "").splitlines():
         line = line.strip()
@@ -949,9 +955,29 @@ def _cookie_header_text(data: str) -> str:
         parts = line.split("\t")
         if len(parts) < 7:
             continue
-        if "instagram.com" in parts[0]:
+        domain = parts[0].lstrip(".")
+        if any(_domain_matches(domain, d) for d in domains):
             pairs.append(f"{parts[5]}={parts[6]}")
     return "; ".join(pairs)
+
+
+def _cookie_value_text(
+    data: str, name: str, domains: tuple[str, ...] = ("instagram.com",)
+) -> str:
+    """Value of one cookie from Netscape text (empty when absent)."""
+    for line in (data or "").splitlines():
+        line = line.strip()
+        if line.startswith("#HttpOnly_"):
+            line = line[len("#HttpOnly_"):]
+        elif not line or line.startswith("#"):
+            continue
+        parts = line.split("\t")
+        if len(parts) < 7 or parts[5] != name:
+            continue
+        domain = parts[0].lstrip(".")
+        if any(_domain_matches(domain, d) for d in domains):
+            return parts[6]
+    return ""
 
 
 def _ig_shortcode_to_pk(code: str) -> int | None:
@@ -1009,64 +1035,181 @@ def _ig_app_probe(url: str, cookie_file: str) -> tuple[bool, str]:
 
 
 _IG_WEB_UA = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
 )
+
+# A signed-in start page embeds the fb_dtsg token; the signed-out page has
+# only lsd/av. Instaloader 4.16 uses the same marker for its login check.
+_IG_FB_DTSG_RE = re.compile(r'"DTSGInitialData",\[\],\{[^{}]*"token":"([^"]+)"')
+
+
+def _ig_http_get(
+    url: str,
+    *,
+    headers: dict,
+    timeout: int = 15,
+    allow_redirects: bool | None = None,
+    proxy: str | None = None,
+):
+    """GET for cookie validation with browser TLS impersonation when available."""
+    kwargs: dict = {"headers": headers, "timeout": timeout}
+    if allow_redirects is not None:
+        kwargs["allow_redirects"] = allow_redirects
+    if proxy:
+        kwargs["proxies"] = {"http": proxy, "https": proxy}
+    if cffi_requests is not None:
+        kwargs["impersonate"] = impersonate_target or "chrome"
+        return cffi_requests.get(url, **kwargs)
+    return requests.get(url, **kwargs)
+
+
+def _ig_validation_routes() -> list[str | None]:
+    """Use configured proxies first; direct VPS probes can get the session revoked."""
+    chain = _proxy_chain()
+    proxies = [p for p in chain if p]
+    return [*proxies, None]
+
+
+def _ig_web_session_probe(
+    cookie: str, csrf: str, proxy: str | None
+) -> tuple[bool, str, bool]:
+    """Check a browser/WebView session against the signed-in start page.
+
+    Returns `(ok, detail, answered)` where `answered` means Instagram
+    actually responded (not a network/proxy failure).
+    """
+    headers = {
+        "X-IG-App-ID": "936619743392459",
+        "X-ASBD-ID": "359341",
+        "X-IG-WWW-Claim": "0",
+        "X-Instagram-AJAX": "1",
+        "X-Requested-With": "XMLHttpRequest",
+        "Origin": "https://www.instagram.com",
+        "Referer": "https://www.instagram.com/",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Sec-Fetch-Dest": "document",
+        "Sec-Fetch-Mode": "navigate",
+        "Sec-Fetch-Site": "none",
+        "User-Agent": _IG_WEB_UA,
+        "Cookie": cookie,
+    }
+    if csrf:
+        headers["X-CSRFToken"] = csrf
+    try:
+        resp = _ig_http_get(
+            "https://www.instagram.com/",
+            headers=headers,
+            allow_redirects=False,
+            proxy=proxy,
+        )
+    except Exception as e:
+        return False, f"web: {str(e)[:80]}", False
+    if resp.status_code in (301, 302, 303, 307, 308):
+        location = resp.headers.get("Location") or ""
+        set_cookie = str(resp.headers.get("Set-Cookie") or "").lower()
+        if "sessionid=deleted" in set_cookie:
+            return False, f"web: {resp.status_code} sessionid rejected", True
+        target = urlparse(location).path or location
+        return (
+            False,
+            f"web: {resp.status_code} redirect {target[:80]}".strip(),
+            True,
+        )
+    if resp.status_code != 200:
+        message = ""
+        try:
+            payload = resp.json()
+            if isinstance(payload, dict):
+                message = str(payload.get("message") or "")
+        except Exception:
+            pass
+        return False, f"web: {resp.status_code} {message[:100]}".strip(), True
+    if _IG_FB_DTSG_RE.search(getattr(resp, "text", "") or ""):
+        return True, "ok", True
+    return False, "web: 200 no fb_dtsg (signed out)", True
+
+
+def _ig_app_session_probe(
+    cookie: str, proxy: str | None
+) -> tuple[bool, str, bool]:
+    """Check a phone-app session against the mobile current-user endpoint."""
+    headers = {
+        "X-IG-App-ID": "124024574287414",
+        "X-ASBD-ID": "359341",
+        "X-IG-WWW-Claim": "0",
+        "Origin": "https://www.instagram.com",
+        "Accept": "*/*",
+        "Accept-Language": "en-US",
+        "User-Agent": _IG_APP_UA,
+        "Cookie": cookie,
+    }
+    try:
+        resp = _ig_http_get(
+            "https://i.instagram.com/api/v1/accounts/current_user/",
+            headers=headers,
+            proxy=proxy,
+        )
+        payload = resp.json()
+    except Exception as e:
+        return False, f"app: {str(e)[:80]}", False
+    if isinstance(payload, dict) and payload.get("user"):
+        return True, "ok", True
+    message = payload.get("message") if isinstance(payload, dict) else ""
+    return (
+        False,
+        f"app: {resp.status_code} {str(message or '')[:100]}".strip(),
+        True,
+    )
 
 
 def validate_instagram_cookies(cookie_data: str) -> tuple[bool, str]:
     """Check an uploaded Instagram session against both API clients.
 
     The export may be a browser session (web client) or a phone session
-    (mobile client), so the current-user endpoint is asked with both
-    identities — either answering with a `user` object means the session is
-    alive. One request per identity, only on an explicit upload/check.
+    (mobile client). Since late 2026 the old web `accounts/current_user/`
+    API answers 401 require_login even for a live session, so the web probe
+    follows Instaloader 4.16: the signed-in www.instagram.com start page
+    embeds the `fb_dtsg` token, the signed-out page does not. App-session
+    exports still answer the mobile current-user endpoint.
+
+    Requests use browser TLS impersonation (curl_cffi) and prefer the
+    configured proxy chain (relay → home) before direct: probing Instagram
+    straight from the VPS can make it reject/clear a live sessionid.
+    Both clients' verdicts are kept in the failure detail, not just the
+    last one.
     """
     cookie = _cookie_header_text(cookie_data)
     if not cookie:
         return False, "no instagram cookies in the file"
-    checks = (
-        (
-            "web",
-            "https://www.instagram.com/api/v1/accounts/current_user/",
-            {
-                "X-IG-App-ID": "936619743392459",
-                "X-ASBD-ID": "359341",
-                "X-IG-WWW-Claim": "0",
-                "Origin": "https://www.instagram.com",
-                "Accept": "*/*",
-                "User-Agent": _IG_WEB_UA,
-            },
-        ),
-        (
-            "app",
-            "https://i.instagram.com/api/v1/accounts/current_user/",
-            {
-                "X-IG-App-ID": "124024574287414",
-                "X-ASBD-ID": "359341",
-                "X-IG-WWW-Claim": "0",
-                "Origin": "https://www.instagram.com",
-                "Accept": "*/*",
-                "Accept-Language": "en-US",
-                "User-Agent": _IG_APP_UA,
-            },
-        ),
-    )
-    detail = ""
-    for name, url, headers in checks:
-        try:
-            resp = requests.get(
-                url, headers={**headers, "Cookie": cookie}, timeout=15
-            )
-            payload = resp.json()
-        except Exception as e:
-            detail = f"{name}: {str(e)[:80]}"
-            continue
-        if isinstance(payload, dict) and payload.get("user"):
+    csrf = _cookie_value_text(cookie_data, "csrftoken")
+    segments: list[str] = []
+    proxy_answered = False
+    for proxy in _ig_validation_routes():
+        if proxy is None and proxy_answered:
+            # A configured proxy reached Instagram and got a definitive
+            # verdict; probing direct from the VPS afterwards can make
+            # Instagram reject/clear a live sessionid.
+            break
+        failures: list[str] = []
+        ok, detail, answered = _ig_web_session_probe(cookie, csrf, proxy)
+        if ok:
             return True, "ok"
-        message = payload.get("message") if isinstance(payload, dict) else ""
-        detail = f"{name}: {resp.status_code} {str(message or '')[:100]}"
-    return False, detail or "session rejected"
+        failures.append(detail)
+        route_answered = answered
+        ok, detail, answered = _ig_app_session_probe(cookie, proxy)
+        if ok:
+            return True, "ok"
+        failures.append(detail)
+        route_answered = route_answered or answered
+        segment = "; ".join(failures) or "session rejected"
+        if proxy:
+            segment = f"via {_route_name(proxy)}: {segment}"
+            if route_answered:
+                proxy_answered = True
+        segments.append(segment)
+    return False, " | ".join(segments) or "session rejected"
 
 
 def validate_instagram_platform() -> tuple[bool, str]:
@@ -1143,15 +1286,18 @@ _THREADS_POST_CODE_RE = re.compile(r"/(?:post|t)/([\w-]+)")
 _THREADS_IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp")
 
 
-def _threads_post_media(
-    html: str, code: str | None = None
-) -> tuple[list[dict], str]:
-    """Media items + post text of a Threads post from its crawler page.
+# Embedded media a text post can point at, in resolution order (same as the
+# yt-dlp plugin). (path under the post, whether the target keeps its own text).
+_THREADS_EMBEDDED_PATHS = (
+    (("text_post_app_info", "linked_inline_media"), False),
+    (("text_post_app_info", "share_info", "reposted_post"), True),
+    (("text_post_app_info", "share_info", "quoted_post"), False),
+    (("text_post_app_info", "share_info", "quoted_attachment_post"), False),
+)
 
-    Each item is {"kind": "photo"|"video", "url"}: carousel items keep their
-    order (a post can mix photos and videos). Largest rendition per item.
-    The target post is selected by shortcode — pages embed many posts.
-    """
+
+def _threads_posts(html: str) -> list[dict]:
+    """Every media-bearing post dict embedded in a Threads crawler page."""
     posts: list[dict] = []
 
     def collect(obj):
@@ -1175,22 +1321,82 @@ def _threads_post_media(
             collect(json.loads(block))
         except (ValueError, TypeError):
             continue
+    return posts
 
-    target = next((p for p in posts if code and p.get("code") == code), None)
-    if target is None:
-        target = next(
-            (
-                p
-                for p in posts
-                if p.get("image_versions2") or p.get("video_versions")
-            ),
-            None,
-        )
+
+def _threads_has_media(post: dict) -> bool:
+    carousel = post.get("carousel_media")
+    if isinstance(carousel, list) and carousel:
+        return True
+    if post.get("video_versions") or post.get("video_dash_manifest"):
+        return True
+    candidates = (post.get("image_versions2") or {}).get("candidates") or []
+    return bool(candidates)
+
+
+def _threads_path(post: dict, path: tuple[str, ...]) -> dict | None:
+    current = post
+    for key in path:
+        if not isinstance(current, dict):
+            return None
+        current = current.get(key)
+    return current if isinstance(current, dict) else None
+
+
+def _threads_target_post(html: str, code: str | None = None) -> dict | None:
+    posts = _threads_posts(html)
+    if code:
+        return next((p for p in posts if p.get("code") == code), None)
+    return next((p for p in posts if _threads_has_media(p)), None)
+
+
+def _threads_caption(post: dict) -> str:
+    caption = (post.get("caption") or {}).get("text") or post.get(
+        "accessibility_caption"
+    )
+    return (caption or "").strip()
+
+
+def _threads_post_media(
+    html: str, code: str | None = None
+) -> tuple[list[dict], str]:
+    """Media items + post text of a Threads post from its crawler page.
+
+    Each item is {"kind": "photo"|"video", "url"}: carousel items keep their
+    order (a post can mix photos and videos). Largest rendition per item.
+    The target post is selected by shortcode — pages embed many posts. When
+    the post itself has no media, embedded media (linked reel, repost, quote
+    or quoted attachment) is resolved the same way the yt-dlp plugin does.
+    """
+    target = _threads_target_post(html, code)
     if target is None:
         return [], ""
-    media_items = target.get("carousel_media")
+
+    media_source = target
+    take_embedded_caption = False
+    if not _threads_has_media(target):
+        for path, take_caption in _THREADS_EMBEDDED_PATHS:
+            candidate = _threads_path(target, path)
+            if candidate is None:
+                continue
+            if take_caption and not _threads_has_media(candidate):
+                # A repost is the original post wholesale and may itself be
+                # a text post with a linked reel.
+                for inner_path, inner_take in _THREADS_EMBEDDED_PATHS:
+                    inner = _threads_path(candidate, inner_path)
+                    if inner is not None and _threads_has_media(inner):
+                        candidate, take_caption = inner, inner_take
+                        break
+            if _threads_has_media(candidate):
+                media_source = candidate
+                take_embedded_caption = take_caption
+                break
+        else:
+            return [], _threads_caption(target)
+
+    media_items = media_source.get("carousel_media")
     if not isinstance(media_items, list) or not media_items:
-        media_items = [target]
+        media_items = [media_source]
 
     items: list[dict] = []
     seen: set[str] = set()
@@ -1217,10 +1423,269 @@ def _threads_post_media(
         if photo_url:
             items.append({"kind": "photo", "url": photo_url})
 
-    caption = (target.get("caption") or {}).get("text") or target.get(
-        "accessibility_caption"
+    caption = (
+        _threads_caption(media_source if take_embedded_caption else target)
+        or _threads_caption(media_source)
     )
-    return items, (caption or "").strip()
+    return items, caption
+
+
+def _threads_quote_unavailable(html: str, code: str | None = None) -> bool:
+    """True when the post shows a quoted attachment that is not available.
+
+    Threads returns ``quoted_attachment_post_unavailable: true`` with no
+    embedded object when the original post was deleted, is private, or is
+    restricted to logged-in viewers. There is nothing else to download.
+    """
+    target = _threads_target_post(html, code)
+    if target is None or _threads_has_media(target):
+        return False
+    tpa = target.get("text_post_app_info") or {}
+    share = tpa.get("share_info") or {}
+    if not share.get("quoted_attachment_post_unavailable"):
+        return False
+    for path, _ in _THREADS_EMBEDDED_PATHS:
+        if path[-1] == "quoted_attachment_post":
+            continue
+        candidate = _threads_path(target, path)
+        if candidate is not None and _threads_has_media(candidate):
+            return False
+    return True
+
+
+def _threads_quote_unavailable_at(
+    url: str, cookie_file: str | None = None
+) -> bool:
+    """Fetch the Threads page and check for an unavailable quoted attachment."""
+    try:
+        page = _threads_page_get(url, cookie_file)
+    except Exception as e:
+        access_log(f"threads page fetch failed: {str(e)[:120]}")
+        return False
+    m = _THREADS_POST_CODE_RE.search(page.url)
+    return _threads_quote_unavailable(page.text, m.group(1) if m else None)
+
+
+# The web GraphQL query behind a Threads permalink page is a persisted query
+# (doc_id + the experiment flags baked into the JS bundle). The crawler SSR
+# page omits quoted attachments hidden from logged-out viewers even when a
+# session cookie is sent, so authenticated fallback asks the web GraphQL
+# endpoint directly. Keep the provider names in sync with the current web app.
+_THREADS_TARGET_DOC_ID = "29775990412032350"
+_THREADS_TARGET_PROVIDERS = (
+    "BarcelonaHasCommunityPermalinkPivots",
+    "BarcelonaHasPodcastV2Consumption",
+    "BarcelonaHasPodcastV2Production",
+    "BarcelonaHasInsightsPermalinkUFI",
+    "BarcelonaIsLoggedIn",
+    "BarcelonaShouldShowFediverseM1Features",
+    "BarcelonaHasDearAlgoConsumption",
+    "BarcelonaHasMetaAiContentAttachments",
+    "BarcelonaHasMWRConsumption",
+    "BarcelonaShouldFetchPostAuthorFullName",
+    "BarcelonaMessagesHasLiveChatMessaging",
+    "BarcelonaHasEventBadge",
+    "BarcelonaHasAMAConsumption",
+    "BarcelonaMessagingHasMetaAIBot",
+    "BarcelonaHasMembersOnlyReplyConsumption",
+    "BarcelonaQuotedPostParentCaptionEnabled",
+    "BarcelonaHasNativeIGVideos",
+    "BarcelonaIsSearchDiscoveryEnabled",
+    "BarcelonaHasCommunities",
+    "BarcelonaHasCommunityHovercards",
+    "BarcelonaHasGameScoreShare",
+    "BarcelonaHasMiddlemistConsumption",
+    "BarcelonaHasPublicViewCountCard",
+    "BarcelonaHasRankedLists",
+    "BarcelonaHasCommunityEntityCard",
+    "BarcelonaHasCommunityIntroCard",
+    "BarcelonaHasCommunityChampionCard",
+    "BarcelonaHasCommunityFounderCard",
+    "BarcelonaHasScorecardCommunity",
+    "BarcelonaHasSportTeamAllegianceCard",
+    "BarcelonaHasStitchedAttachment",
+    "BarcelonaHasMessaging",
+    "BarcelonaHasProfileUpdatePost",
+    "BarcelonaHasLiveChatHostlessUI",
+    "BarcelonaHasLiveChatCardRedesign",
+    "BarcelonaHasThreadsFriendsApplication",
+    "BarcelonaHasSpoilersDwell",
+    "BarcelonaOptionalCookiesEnabled",
+    "BarcelonaHasUnseenReplies",
+    "BarcelonaHasWebFavicons",
+    "BarcelonaIsCrawler",
+    "BarcelonaHasDearAlgoWebProduction",
+    "BarcelonaHasCommunityTopContributors",
+    "BarcelonaIsDesktop",
+    "BarcelonaHasTopLevelSaveButton",
+    "BarcelonaHasUFINotInterested",
+    "BarcelonaHasReactionsUFI",
+    "BarcelonaHasCustomLikesConsumption",
+    "BarcelonaHasReactionsWebRollout",
+    "BarcelonaHasReactionsConsumption",
+    "BarcelonaHasViewerReplied",
+    "BarcelonaHasPrivateRepliesDeprecation",
+    "BarcelonaHasGhostPostEmojiActivation",
+    "BarcelonaHasGhostPostProduction",
+    "BarcelonaHasKeyboardShortcuts",
+    "BarcelonaHasNewsletterLinkPreview",
+    "BarcelonaHasMiddlemistCreation",
+    "BarcelonaIsLoggedOutShareTestEnabled",
+    "BarcelonaHasAdditionalLikeCount",
+    "BarcelonaHasPodcastTranscriptConsumption",
+    "BarcelonaHasInsightsMetricShareCard",
+    "BarcelonaHasPublicViewCountShareCard",
+    "BarcelonaHasScorecardReminder",
+    "BarcelonaShouldShowFediverseM075Features",
+    "BarcelonaIsInternalUser",
+)
+
+
+def _threads_load_cookies(session, path: str) -> None:
+    """Load matching Netscape cookies into a requests session."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            data = f.read()
+    except OSError:
+        return
+    domains = ("threads.com", "threads.net", "instagram.com")
+    for line in data.splitlines():
+        line = line.strip()
+        if line.startswith("#HttpOnly_"):
+            line = line[len("#HttpOnly_"):]
+        elif not line or line.startswith("#"):
+            continue
+        parts = line.split("\t")
+        if len(parts) < 7:
+            continue
+        domain = parts[0].lstrip(".")
+        if not any(_domain_matches(domain, d) for d in domains):
+            continue
+        try:
+            session.cookies.set(parts[5], parts[6], domain=parts[0], path=parts[2])
+        except Exception:
+            continue
+
+
+def _fetch_threads_graphql_media(
+    url: str, cookie_file: str | None = None
+) -> tuple[list[dict], str]:
+    """Fetch a Threads post via the web GraphQL API with stored cookies.
+
+    Returns (media items, caption). Empty when no usable cookies are loaded
+    or the page/API answers without media. The crawler HTML does not include
+    login-only quoted attachments, so this is the authenticated fallback.
+    """
+    temp_cookie = None
+    if cookie_file is None:
+        temp_cookie = _cookie_for(url, "threads_gql")
+        cookie_file = temp_cookie
+    if not cookie_file:
+        return [], ""
+    if not _threads_cookie_header(cookie_file):
+        if temp_cookie and os.path.exists(temp_cookie):
+            try:
+                os.remove(temp_cookie)
+            except OSError:
+                pass
+        return [], ""
+    session = requests.Session()
+    session.headers.update(
+        {"User-Agent": _IG_MOBILE_UA, "Accept-Language": "en-US,en;q=0.9"}
+    )
+    _threads_load_cookies(session, cookie_file)
+    try:
+        try:
+            page = session.get(url, timeout=30, allow_redirects=True)
+            page.raise_for_status()
+        except Exception as e:
+            access_log(f"threads graphql page fetch failed: {str(e)[:120]}")
+            return [], ""
+        html = page.text
+        post_id = None
+        m = re.search(r'"post_id":"(\d+)"', html)
+        if m:
+            post_id = m.group(1)
+        if not post_id:
+            code_m = _THREADS_POST_CODE_RE.search(page.url)
+            if code_m:
+                pk = _ig_shortcode_to_pk(code_m.group(1))
+                post_id = str(pk) if pk else None
+        lsd_m = re.search(r'"LSD",\[\],\{"token":"([^"]+)"', html)
+        if not post_id or not lsd_m:
+            access_log("threads graphql: page shell has no post_id/lsd")
+            return [], ""
+        app_m = re.search(r'X-IG-App-ID":"(\d+)"', html)
+        app_id = app_m.group(1) if app_m else "1412234116260832"
+        parsed = urlparse(page.url)
+        origin = f"{parsed.scheme}://{parsed.netloc}"
+        variables = {"postID": post_id}
+        for pv in _THREADS_TARGET_PROVIDERS:
+            variables[
+                f"__relay_internal__pv__{pv}relayprovider"
+            ] = False
+        form = {
+            "av": "0",
+            "__user": "0",
+            "__a": "1",
+            "__req": "1",
+            "lsd": lsd_m.group(1),
+            "__comet_req": "122",
+            "fb_api_caller_class": "RelayModern",
+            "fb_api_req_friendly_name": "BarcelonaPostPageTargetQuery",
+            "variables": json.dumps(variables),
+            "server_timestamps": "true",
+            "doc_id": _THREADS_TARGET_DOC_ID,
+        }
+        headers = {
+            "X-IG-App-ID": app_id,
+            "X-FB-LSD": lsd_m.group(1),
+            "X-ASBD-ID": "359341",
+            "X-IG-WWW-Claim": "0",
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Origin": origin,
+            "Referer": page.url,
+            "X-FB-Friendly-Name": "BarcelonaPostPageTargetQuery",
+            "Accept": "*/*",
+        }
+        try:
+            resp = session.post(
+                f"{origin}/api/graphql/",
+                data=form,
+                headers=headers,
+                timeout=30,
+            )
+            payload = resp.json()
+        except Exception as e:
+            access_log(f"threads graphql request failed: {str(e)[:120]}")
+            return [], ""
+        media = (payload.get("data") or {}).get("media")
+        if not isinstance(media, dict) or not media:
+            errs = payload.get("errors") or []
+            if errs:
+                access_log(
+                    f"threads graphql error: {str(errs[0].get('message'))[:120]}"
+                )
+            else:
+                access_log("threads graphql: no media in response")
+            return [], ""
+        code = media.get("code") or (
+            _THREADS_POST_CODE_RE.search(page.url).group(1)
+            if _THREADS_POST_CODE_RE.search(page.url)
+            else None
+        )
+        synthetic = (
+            '<script type="application/json">'
+            + json.dumps({"media": media}, ensure_ascii=False)
+            + "</script>"
+        )
+        return _threads_post_media(synthetic, code)
+    finally:
+        if temp_cookie and os.path.exists(temp_cookie):
+            try:
+                os.remove(temp_cookie)
+            except OSError:
+                pass
 
 
 def _download_threads_items(items: list[dict], out_dir: str, token: int) -> list[str]:
@@ -1252,17 +1717,46 @@ def _download_threads_items(items: list[dict], out_dir: str, token: int) -> list
     return files
 
 
+_THREADS_COOKIE_DOMAINS = ("threads.com", "threads.net", "instagram.com")
+
+
+def _threads_cookie_header(cookie_file: str | None) -> str:
+    if not cookie_file:
+        return ""
+    return _cookie_header(cookie_file, _THREADS_COOKIE_DOMAINS)
+
+
+def _threads_page_get(url: str, cookie_file: str | None = None):
+    """Fetch a Threads crawler page, optionally authenticated with cookies."""
+    temp_cookie = None
+    if cookie_file is None:
+        temp_cookie = _cookie_for(url, "threads_page")
+        cookie_file = temp_cookie
+    headers = {"User-Agent": _THREADS_CRAWLER_UA}
+    try:
+        cookie = _threads_cookie_header(cookie_file)
+        if cookie:
+            headers["Cookie"] = cookie
+        page = requests.get(url, headers=headers, timeout=30)
+        page.raise_for_status()
+        return page
+    finally:
+        if temp_cookie and os.path.exists(temp_cookie):
+            try:
+                os.remove(temp_cookie)
+            except OSError:
+                pass
+
+
 def _fetch_threads_images(
-    url: str, out_dir: str, token: int
+    url: str, out_dir: str, token: int, cookie_file: str | None = None
 ) -> tuple[list[str], str]:
     """Download a Threads post's media (single or carousel).
 
     Returns (paths, post text) — the text becomes the caption.
     """
-    headers = {"User-Agent": _THREADS_CRAWLER_UA}
     try:
-        page = requests.get(url, headers=headers, timeout=30)
-        page.raise_for_status()
+        page = _threads_page_get(url, cookie_file)
     except Exception as e:
         access_log(f"threads page fetch failed: {str(e)[:120]}")
         return [], ""
@@ -1272,17 +1766,15 @@ def _fetch_threads_images(
 
 
 def _fetch_threads_carousel(
-    url: str, out_dir: str, token: int
+    url: str, out_dir: str, token: int, cookie_file: str | None = None
 ) -> tuple[list[str], str]:
     """Download a Threads *carousel* post's media (photos and videos mixed).
 
     Returns ([], "") for ordinary single-media posts — those go through the
     regular video/image paths.
     """
-    headers = {"User-Agent": _THREADS_CRAWLER_UA}
     try:
-        page = requests.get(url, headers=headers, timeout=30)
-        page.raise_for_status()
+        page = _threads_page_get(url, cookie_file)
     except Exception as e:
         access_log(f"threads page fetch failed: {str(e)[:120]}")
         return [], ""
@@ -1584,6 +2076,28 @@ def _fetch_media_files(
                 if leftover.startswith(str(token)):
                     os.remove(os.path.join(config.output_folder, leftover))
         if last_err is not None:
+            if (
+                platform_for_url(url) == "threads"
+                and _is_text_only_post_error(last_err)
+                and not audio
+            ):
+                # Logged-in quoted media is absent from the crawler page;
+                # try the authenticated web GraphQL query before giving up.
+                items, caption_title = _fetch_threads_graphql_media(
+                    url, cookie_file
+                )
+                if items:
+                    files = _download_threads_items(
+                        items, config.output_folder, token
+                    )
+                    if files:
+                        return files, {"title": caption_title}, used_route
+                if _threads_quote_unavailable_at(url, cookie_file):
+                    raise DownloadError(
+                        "threads-quoted-post-unavailable"
+                        if _threads_cookie_header(cookie_file)
+                        else "threads-quoted-post-needs-cookies"
+                    )
             raise last_err
         if info and platform_for_url(url) in ("threads", "instagram"):
             _promote_post_caption(info)
@@ -1611,4 +2125,14 @@ def _is_no_video_error(e: Exception) -> bool:
             "no downloadable video",
         )
     )
+
+
+def _is_text_only_post_error(e: Exception) -> bool:
+    """True when a Threads post carries no media at all (text-only).
+
+    The plugin's no-video message also covers image posts and image-only
+    carousels, which still need the image fallback; the `text-only or
+    unsupported` marker is emitted only when there is nothing to fetch.
+    """
+    return "text-only or unsupported" in str(e).lower()
 

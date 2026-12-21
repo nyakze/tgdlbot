@@ -87,6 +87,29 @@ FB_COOKIE_TXT = (
 )
 
 
+def test_ytdlnis_microsecond_expiry_is_normalized():
+    data = (
+        "# Netscape HTTP Cookie File\n"
+        "#HttpOnly_.instagram.com\tTRUE\t/\tTRUE\t13473881913778966\tsessionid\tabc\n"
+        ".instagram.com\tTRUE\t/\tTRUE\t1797897600\tcsrftoken\ttok\n"
+        ".instagram.com\tTRUE\t/\tTRUE\t0\trur\tvalue\n"
+    )
+    grouped = storage.group_cookies_by_platform(data)["instagram"]
+    assert "\t1829408313\tsessionid\tabc" in grouped
+    assert "#HttpOnly_" in grouped
+    assert "\t1797897600\tcsrftoken\ttok" in grouped
+    assert "\t0\trur\tvalue" in grouped
+
+
+def test_personal_cookie_upload_normalizes_ytdlnis_expiry():
+    data = (
+        "# Netscape HTTP Cookie File\n"
+        ".instagram.com\tTRUE\t/\tTRUE\t13473881913778966\tsessionid\tabc\n"
+    )
+    filtered = storage.filter_cookies_by_domain(data)
+    assert "\t1829408313\tsessionid\tabc" in filtered
+
+
 def test_facebook_cookies_are_grouped():
     groups = storage.group_cookies_by_platform(FB_COOKIE_TXT)
     assert "facebook" in groups
