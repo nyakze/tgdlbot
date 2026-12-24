@@ -36,7 +36,9 @@ from media import (
     _fetch_threads_images,
     _threads_cookie_header,
     _threads_quote_unavailable_at,
+    _fetch_vk_audio_playlist,
     _fetch_yamusic_album,
+    _fetch_yamusic_playlist,
     _fetch_yamusic_track,
     _ig_carousel_files,
     _ig_app_probe,
@@ -62,8 +64,10 @@ from media import (
     looks_like_audio,
     validate_instagram_cookies,
     validate_instagram_platform,
+    vk_audio_playlist_id,
     yamusic_album_id,
     yamusic_non_track,
+    yamusic_playlist_id,
     yamusic_track_id,
 )
 from settings import (
@@ -1362,6 +1366,14 @@ def _download_error_message(e: Exception | str, lang: str | None = None) -> str:
 
     if "yamusic-album-pm-only" in err:
         return t("yamusic_album_pm_only", lang=lang)
+    if "yamusic-playlist-pm-only" in err:
+        return t("yamusic_playlist_pm_only", lang=lang)
+    if "vk-audio-playlist-pm-only" in err:
+        return t("vk_audio_playlist_pm_only", lang=lang)
+    if "vk-audio-needs-cookies" in err:
+        return t("vk_audio_needs_cookies", lang=lang)
+    if "vk music api requires verification" in err:
+        return t("vk_audio_verification", lang=lang)
     if "confirm your age" in err or "inappropriate for some users" in err:
         return t("err_age_restricted", lang=lang)
     if "members-only" in err or "join this channel" in err:
@@ -1607,8 +1619,8 @@ def _perform_download(
             _attach_cookies()
 
         if yamusic_non_track(url):
-            # playlists / artist pages: still unsupported (albums are handled
-            # by the official API below)
+            # artist pages etc.: still unsupported (tracks, albums and
+            # playlists are handled by the official API below)
             raise DownloadError(t("yamusic_track_only"))
 
         def _finish_album(album_files: list[str], caption_title: str) -> None:
@@ -1771,6 +1783,120 @@ def _perform_download(
                     t(
                         "yamusic_album_truncated",
                         limit=yalbum.get("limit") or 50,
+                    ),
+                    reply_to_message_id=message.message_id,
+                )
+            log_event(
+                message.from_user.id,
+                "pm",
+                url,
+                kind="audio",
+                bytes_=total_bytes,
+                duration=time.time() - t0,
+                route="direct",
+                chat_id=message.chat.id,
+            )
+            if forward:
+                tracker.stop()
+                bot.edit_message_text(
+                    chat_id=message.chat.id,
+                    message_id=msg.message_id,
+                    text=t("file_forwarded"),
+                )
+            else:
+                bot.delete_message(message.chat.id, msg.message_id)
+        elif yamusic_playlist_id(url):
+            # Yandex Music playlist (share UUID or legacy user/kind link):
+            # each track is downloaded and delivered as its own audio message
+            def _playlist_stage(done: int, total: int, _title: str) -> None:
+                pm_stage(t("yamusic_playlist_progress", i=done, n=total))
+
+            ypaths, yinfos, yplaylist = _fetch_yamusic_playlist(
+                url, config.output_folder, on_track=_playlist_stage
+            )
+            pm_stage(t("sending_files"))
+            total_bytes = 0
+            for idx, (ypath, _yinfo) in enumerate(zip(ypaths, yinfos)):
+                track_url = _yinfo.get("webpage_url") or url
+                download = dict(_yinfo)
+                download["filepath"] = ypath
+                download["webpage_url"] = track_url
+                sent_file_id = _edit_with_flood_retry(
+                    _send_media, message, download, True, forward, track_url
+                )
+                if os.path.exists(ypath):
+                    total_bytes += os.path.getsize(ypath)
+                if sent_file_id and not forward:
+                    # cache each track under its own URL, like albums do
+                    _cache_store(
+                        track_url,
+                        "audio",
+                        file_id=sent_file_id,
+                        title=_yinfo.get("title") or "",
+                    )
+                if idx + 1 < len(ypaths):
+                    # stay under Telegram's per-chat message rate
+                    time.sleep(1)
+            if yplaylist.get("truncated"):
+                bot.send_message(
+                    message.chat.id,
+                    t(
+                        "yamusic_playlist_truncated",
+                        limit=yplaylist.get("limit") or 50,
+                    ),
+                    reply_to_message_id=message.message_id,
+                )
+            log_event(
+                message.from_user.id,
+                "pm",
+                url,
+                kind="audio",
+                bytes_=total_bytes,
+                duration=time.time() - t0,
+                route="direct",
+                chat_id=message.chat.id,
+            )
+            if forward:
+                tracker.stop()
+                bot.edit_message_text(
+                    chat_id=message.chat.id,
+                    message_id=msg.message_id,
+                    text=t("file_forwarded"),
+                )
+            else:
+                bot.delete_message(message.chat.id, msg.message_id)
+        elif vk_audio_playlist_id(url):
+            # VK audio playlist: private web API with admin-uploaded VK
+            # cookies; each track is delivered as its own audio message
+            def _vk_album_stage(done: int, total: int, _title: str) -> None:
+                pm_stage(t("vk_audio_progress", i=done, n=total))
+
+            vpaths, vinfos, vplaylist = _fetch_vk_audio_playlist(
+                url,
+                config.output_folder,
+                on_track=_vk_album_stage,
+                file_prefix=f"{video_title}_",
+            )
+            pm_stage(t("sending_files"))
+            total_bytes = 0
+            for idx, (vpath, _vinfo) in enumerate(zip(vpaths, vinfos)):
+                download = dict(_vinfo)
+                download["filepath"] = vpath
+                download["webpage_url"] = url
+                _edit_with_flood_retry(
+                    _send_media, message, download, True, forward, url
+                )
+                if os.path.exists(vpath):
+                    total_bytes += os.path.getsize(vpath)
+                if idx + 1 < len(vpaths):
+                    # stay under Telegram's per-chat message rate
+                    time.sleep(1)
+            if vplaylist.get("truncated"):
+                bot.send_message(
+                    message.chat.id,
+                    t(
+                        "vk_audio_truncated",
+                        limit=vplaylist.get("limit") or 50,
                     ),
                     reply_to_message_id=message.message_id,
                 )

@@ -216,8 +216,8 @@ STRINGS: dict[str, dict[str, str]] = {
             "id.yandex.ru → Security → Devices → remove «Yandex Music Player»."
         ),
         "yamusic_track_only": (
-            "🎵 This Yandex Music link is not a track or an album — playlists "
-            "and artist pages aren't supported yet."
+            "🎵 This Yandex Music link is not a track, an album or a playlist — "
+            "artist pages aren't supported yet."
         ),
         "yamusic_album_pm_only": (
             "🎵 Yandex Music albums can only be downloaded in a private chat "
@@ -227,6 +227,33 @@ STRINGS: dict[str, dict[str, str]] = {
         "yamusic_album_truncated": (
             "🎵 The album has more tracks than the bot sends per request — "
             "only the first {limit} were delivered."
+        ),
+        "yamusic_playlist_pm_only": (
+            "🎵 Yandex Music playlists can only be downloaded in a private chat "
+            "with the bot — send the link to me directly."
+        ),
+        "yamusic_playlist_progress": "🎵 Playlist: downloading track {i} of {n}…",
+        "yamusic_playlist_truncated": (
+            "🎵 The playlist has more tracks than the bot sends per request — "
+            "only the first {limit} were delivered."
+        ),
+        "vk_audio_needs_cookies": (
+            "🎵 VK audio needs a logged-in VK session — ask the bot admin to "
+            "upload VK browser cookies via /cookies (export while logged in "
+            "at vk.ru)."
+        ),
+        "vk_audio_playlist_pm_only": (
+            "🎵 VK audio playlists can only be downloaded in a private chat "
+            "with the bot — send the link to me directly."
+        ),
+        "vk_audio_progress": "🎵 VK playlist: downloading track {i} of {n}…",
+        "vk_audio_truncated": (
+            "🎵 The playlist has more tracks than the bot sends per request — "
+            "only the first {limit} were delivered."
+        ),
+        "vk_audio_verification": (
+            "❌ VK asked for verification/captcha for this session — upload "
+            "fresh VK cookies via /cookies."
         ),
         "stats_alltime": (
             "🗓 All time: {total} requests · {users} users · {size} · 🔄 {trans} transcoded"
@@ -609,7 +636,7 @@ STRINGS: dict[str, dict[str, str]] = {
             "Безопасность → Входы и устройства → удалить «Yandex Music Player»."
         ),
         "yamusic_track_only": (
-            "🎵 Эта ссылка Яндекс.Музыки — не трек и не альбом: плейлисты и "
+            "🎵 Эта ссылка Яндекс.Музыки — не трек, не альбом и не плейлист: "
             "страницы артистов пока не поддерживаются."
         ),
         "yamusic_album_pm_only": (
@@ -620,6 +647,33 @@ STRINGS: dict[str, dict[str, str]] = {
         "yamusic_album_truncated": (
             "🎵 В альбоме больше треков, чем бот отправляет за раз — "
             "доставлены только первые {limit}."
+        ),
+        "yamusic_playlist_pm_only": (
+            "🎵 Плейлисты Яндекс.Музыки скачиваются только в личке с ботом — "
+            "пришли ссылку мне напрямую."
+        ),
+        "yamusic_playlist_progress": "🎵 Плейлист: качаю трек {i} из {n}…",
+        "yamusic_playlist_truncated": (
+            "🎵 В плейлисте больше треков, чем бот отправляет за раз — "
+            "доставлены только первые {limit}."
+        ),
+        "vk_audio_needs_cookies": (
+            "🎵 Для музыки VK нужна авторизованная сессия — попросите админа "
+            "бота загрузить куки VK из браузера через /cookies (экспорт со "
+            "страницы входа vk.ru)."
+        ),
+        "vk_audio_playlist_pm_only": (
+            "🎵 Плейлисты VK скачиваются только в личке с ботом — пришли "
+            "ссылку мне напрямую."
+        ),
+        "vk_audio_progress": "🎵 Плейлист VK: качаю трек {i} из {n}…",
+        "vk_audio_truncated": (
+            "🎵 В плейлисте больше треков, чем бот отправляет за раз — "
+            "доставлены только первые {limit}."
+        ),
+        "vk_audio_verification": (
+            "❌ VK запросил проверку/капчу для этой сессии — загрузите свежие "
+            "куки VK через /cookies."
         ),
         "stats_alltime": (
             "🗓 За всё время: {total} запросов · {users} пользователей · {size} · 🔄 {trans} транскодировано"

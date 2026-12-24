@@ -11,7 +11,7 @@ import shutil
 import subprocess
 import time
 import xml.etree.ElementTree as ET
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 import requests
 import yt_dlp
@@ -76,6 +76,8 @@ AUTH_ERROR_MARKERS = (
     "certain audiences",
     # yt-dlp's generic login hint appended by raise_login_required
     "use --cookies",
+    # VK audio web session rejected/missing (admin uploads cookies via /cookies)
+    "vk-audio-needs-cookies",
 )
 
 
@@ -452,6 +454,58 @@ def _remux_faststart(path: str, on_stage=None) -> tuple[str, bool]:
     return path, transcoded
 
 
+def _sanitize_vk_subtitles(data) -> None:
+    """Replace `title: null` in VK subtitle entries with `.srt`.
+
+    yt-dlp's VK extractor (as of 2026.12.12/master) does
+    `sub.get('title', '.srt').split('.')`; for videos whose subtitle list
+    contains `"title": null` the default is not used, the call raises
+    AttributeError and the whole extraction crashes (the bot then shows
+    "unexpected error"). Walk parsed JSON payloads in place and fill in the
+    default so the extractor keeps working.
+    """
+    stack = [data]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            subs = node.get("subs")
+            if isinstance(subs, list):
+                for sub in subs:
+                    if isinstance(sub, dict) and sub.get("title") is None:
+                        sub["title"] = ".srt"
+            stack.extend(node.values())
+        elif isinstance(node, list):
+            stack.extend(node)
+
+
+def _patch_yt_dlp_vk_subs() -> None:
+    """Apply the VK subtitle-title workaround without touching site-packages.
+
+    VK extractors parse their API/page payloads through `_parse_json`
+    (`_download_json` resolves the parser by name), so an override on
+    VKBaseIE catches both the full-page and embed extraction paths.
+    """
+    try:
+        from yt_dlp.extractor import vk as _vk
+    except Exception:
+        return
+    base = _vk.VKBaseIE
+    original = base._parse_json
+    if getattr(original, "_tgdl_vk_subs_fix", False):
+        return
+
+    def _parse_json(self, json_string, *args, **kwargs):
+        parsed = original(self, json_string, *args, **kwargs)
+        _sanitize_vk_subtitles(parsed)
+        return parsed
+
+    _parse_json._tgdl_vk_subs_fix = True
+    base._parse_json = _parse_json
+
+
+_patch_yt_dlp_vk_subs()
+
+
 def _ydl_net_opts() -> dict:
     """Shared yt-dlp options: TLS impersonation + PO token provider.
 
@@ -527,6 +581,9 @@ _YAMUSIC_TRACK_RE = re.compile(
     r"/album/(?P<album>\d+)/track/(?P<track>\d+)"
 )
 _YAMUSIC_ALBUM_RE = re.compile(r"/album/(?P<album>\d+)(?:/|$|[?#])")
+_YAMUSIC_PLAYLIST_RE = re.compile(
+    r"/(?:users/(?P<user>[^/?#]+)/)?playlists/(?P<playlist>[0-9A-Za-z_-]+)"
+)
 _YAMUSIC_HOST_RE = re.compile(r"https?://music\.yandex\.(?:ru|kz|ua|by|com)/")
 
 
@@ -546,14 +603,35 @@ def yamusic_album_id(url: str) -> str | None:
     return m.group("album") if m else None
 
 
-def yamusic_non_track(url: str) -> bool:
-    """True for Yandex Music URLs that are neither a track nor an album.
+def yamusic_playlist_id(url: str) -> dict | None:
+    """Reference for a Yandex Music playlist URL, else None.
 
-    That is playlists, artist pages and the like — albums have their own API
-    flow (`_fetch_yamusic_album`).
+    New share links use `/playlists/<uuid>`; legacy links look like
+    `/users/<user>/playlists/<kind>`. Returns {"uuid": ...} or
+    {"user": ..., "kind": ...}.
+    """
+    if not _YAMUSIC_HOST_RE.match(url or ""):
+        return None
+    m = _YAMUSIC_PLAYLIST_RE.search(url or "")
+    if not m:
+        return None
+    user = m.group("user")
+    if user:
+        return {"user": user, "kind": m.group("playlist")}
+    return {"uuid": m.group("playlist")}
+
+
+def yamusic_non_track(url: str) -> bool:
+    """True for Yandex Music URLs that are not a track, album or playlist.
+
+    That is artist pages and the like — tracks, albums
+    (`_fetch_yamusic_album`) and playlists (`_fetch_yamusic_playlist`) have
+    their own API flows.
     """
     return bool(_YAMUSIC_HOST_RE.match(url or "")) and not (
-        yamusic_track_id(url) or yamusic_album_id(url)
+        yamusic_track_id(url)
+        or yamusic_album_id(url)
+        or yamusic_playlist_id(url)
     )
 
 
@@ -566,7 +644,12 @@ def looks_like_audio(url: str) -> bool:
     Used for card texts ("the track will appear here") — wrong guesses only
     change wording, never behaviour.
     """
-    if yamusic_track_id(url) or yamusic_album_id(url):
+    if (
+        yamusic_track_id(url)
+        or yamusic_album_id(url)
+        or yamusic_playlist_id(url)
+        or vk_audio_playlist_id(url)
+    ):
         return True
     try:
         host = urlparse(url).netloc.lower()
@@ -858,6 +941,657 @@ def _fetch_yamusic_album(
     return paths, infos, info
 
 
+def _yamusic_playlist_tracks(playlist: dict, headers: dict) -> list[dict]:
+    """Normalize playlist entries into full track objects.
+
+    Playlist responses may wrap tracks as `{id, track}` or ship short entries
+    without metadata (when `rich-tracks` is not honored, or for legacy
+    entries). Missing metadata is resolved in one batch via `POST /tracks`.
+    """
+    tracks: list[dict] = []
+    missing: list[str] = []
+    for entry in playlist.get("tracks") or []:
+        if isinstance(entry, dict) and isinstance(entry.get("track"), dict):
+            track = dict(entry["track"])
+            if track.get("id") is None and entry.get("id") is not None:
+                track["id"] = entry.get("id")
+            if "available" not in track and "available" in entry:
+                track["available"] = entry["available"]
+        elif isinstance(entry, dict):
+            track = dict(entry)
+        elif entry is not None:
+            track = {"id": entry}
+        else:
+            continue
+        track_id = track.get("id") or track.get("realId")
+        if track_id is None:
+            continue
+        if track.get("id") is None:
+            track["id"] = track_id
+        if not track.get("title"):
+            missing.append(str(track_id))
+        tracks.append(track)
+    if missing:
+        try:
+            detailed = _yamusic_api_result(
+                requests.post(
+                    "https://api.music.yandex.net/tracks",
+                    data={
+                        "track-ids": ",".join(missing),
+                        "with-positions": "False",
+                    },
+                    headers=headers,
+                    timeout=30,
+                ).json()
+            ) or []
+        except Exception as e:
+            access_log(
+                f"yandex music playlist metadata failed: {str(e)[:120]}"
+            )
+            detailed = []
+        by_id = {
+            str(t.get("id")): t
+            for t in detailed
+            if isinstance(t, dict) and t.get("id") is not None
+        }
+        if by_id:
+            tracks = [
+                by_id.get(str(t.get("id")), t) if not t.get("title") else t
+                for t in tracks
+            ]
+    return tracks
+
+
+def _fetch_yamusic_playlist(
+    url: str, out_dir: str, on_track=None, max_tracks: int = 50
+) -> tuple[list[str], list[dict], dict]:
+    """Download every track of a Yandex Music playlist via the official API.
+
+    Supports both `/playlists/<uuid>` share links and legacy
+    `/users/<user>/playlists/<kind>` links. Returns (paths, per-track infos,
+    playlist info); PM-only like albums. Broken tracks are skipped.
+    """
+    ref = yamusic_playlist_id(url)
+    if not ref:
+        raise DownloadError("Not a Yandex Music playlist URL")
+    headers = _yamusic_headers()
+    if ref.get("uuid"):
+        endpoint = f"https://api.music.yandex.net/playlist/{ref['uuid']}"
+    else:
+        endpoint = (
+            f"https://api.music.yandex.net/users/{ref['user']}"
+            f"/playlists/{ref['kind']}"
+        )
+    try:
+        playlist = _yamusic_api_result(
+            requests.get(
+                f"{endpoint}?page-size=100&rich-tracks=true",
+                headers=headers,
+                timeout=30,
+            ).json()
+        )
+    except DownloadError:
+        raise
+    except Exception as e:
+        raise DownloadError(f"Yandex Music API error: {str(e)[:150]}")
+
+    tracks = _yamusic_playlist_tracks(playlist, headers)
+    playable = [
+        t for t in tracks
+        if t.get("id") is not None and t.get("available") is not False
+    ]
+    if not playable:
+        raise DownloadError("Yandex Music: this playlist has no downloadable tracks")
+
+    selected = playable[:max_tracks]
+    paths: list[str] = []
+    infos: list[dict] = []
+    errors: list[str] = []
+    for idx, track in enumerate(selected, start=1):
+        track_id = str(track["id"])
+        label = track.get("title") or track_id
+        if on_track:
+            try:
+                on_track(idx, len(selected), label)
+            except Exception:
+                pass
+        albums = track.get("albums") or []
+        album = albums[0] if albums and isinstance(albums[0], dict) else {}
+        album_id = album.get("id")
+        page_url = (
+            f"https://music.yandex.ru/album/{album_id}/track/{track_id}"
+            if album_id else url
+        )
+        try:
+            path, info = _write_yamusic_track(
+                track_id,
+                track,
+                out_dir,
+                headers,
+                position=idx,
+                page_url=page_url,
+            )
+            paths.append(path)
+            infos.append(info)
+        except DownloadError as e:
+            errors.append(f"{label}: {str(e)[:120]}")
+            access_log(
+                f"yandex music track skipped ({track_id}): {str(e)[:120]}"
+            )
+    if not paths:
+        detail = errors[-1] if errors else "no downloadable tracks"
+        raise DownloadError(f"Yandex Music playlist failed: {detail}")
+
+    cover = ""
+    cover_obj = playlist.get("cover")
+    if isinstance(cover_obj, dict):
+        cover = cover_obj.get("uri") or ""
+    if not cover:
+        cover = playlist.get("coverUri") or playlist.get("ogImage") or ""
+    if cover and not cover.startswith(("http://", "https://")):
+        cover = "https://" + cover.replace("%%", "orig")
+    else:
+        cover = cover.replace("%%", "orig")
+    playlist_ref = ref.get("uuid") or f"{ref.get('user')}:{ref.get('kind')}"
+    info = {
+        "id": playlist_ref,
+        "title": playlist.get("title") or f"Playlist {playlist_ref}",
+        "webpage_url": url,
+        "thumbnail": cover or None,
+        "track_count": len(playable),
+        "downloaded": len(paths),
+        "truncated": max(0, len(playable) - len(selected)),
+        "limit": max_tracks,
+        "errors": errors,
+    }
+    return paths, infos, info
+
+
+# --- VK Music ---------------------------------------------------------------
+# VK audio is not exposed by yt-dlp and the site requires a logged-in web
+# session. The protocol follows the current VK web player: exchange the
+# browser cookies (admin-uploaded via /cookies) for a short-lived web token at
+# login.vk.ru, then call the private web.api.vk.ru music methods. Track URLs
+# are short-lived HLS links, so each track is resolved right before ffmpeg
+# downloads it.
+
+_VK_HOST_RE = re.compile(r"https?://(?:[a-z0-9-]+\.)*(?:vk\.ru|vk\.com)/", re.I)
+_VK_AUDIO_PLAYLIST_RE = re.compile(
+    r"/(?:audio_playlist|music/(?:playlist|album)/)"
+    r"(?P<owner>-?\d+)_(?P<playlist>\d+)"
+    r"(?:_(?P<key>[A-Za-z0-9_-]+))?"
+)
+_VK_WEB_TOKEN_URL = "https://login.vk.ru/?act=web_token"
+_VK_API_BASE = "https://web.api.vk.ru/method/"
+_VK_WEB_APP_ID = "6287487"
+_VK_API_VERSION = "5.289"
+_VK_USER_AGENT = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36"
+)
+_VK_COOKIE_DOMAINS = ("vk.com", "vk.ru")
+_VK_READ_METHODS = {
+    "audio.get",
+    "audio.getById",
+    "audio.getPlaylists",
+}
+
+
+def vk_audio_playlist_id(url: str) -> dict | None:
+    """Parsed VK audio playlist reference for a VK Music playlist URL.
+
+    Supports `vk.ru/audio_playlist<owner>_<id>`, `vk.com/music/playlist/...`
+    and `music/album/...` links (including m.vk.com and optional access keys).
+    Returns {"owner_id", "playlist_id", "access_key"} or None.
+    """
+    if not _VK_HOST_RE.match(url or ""):
+        return None
+    m = _VK_AUDIO_PLAYLIST_RE.search(url or "")
+    if not m:
+        return None
+    key = m.group("key") or ""
+    if not key:
+        try:
+            query = parse_qs(urlparse(url).query)
+            key = (query.get("access_key") or [""])[0]
+        except ValueError:
+            key = ""
+    return {
+        "owner_id": int(m.group("owner")),
+        "playlist_id": int(m.group("playlist")),
+        "access_key": key or None,
+    }
+
+
+def _vk_cookie_header(path: str) -> str:
+    """Cookie header with VK cookies (vk.ru wins over duplicate vk.com names)."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            data = f.read()
+    except OSError:
+        return ""
+    chosen: dict[str, tuple[str, str]] = {}
+    for line in data.splitlines():
+        line = line.strip()
+        if line.startswith("#HttpOnly_"):
+            line = line[len("#HttpOnly_"):]
+        elif not line or line.startswith("#"):
+            continue
+        parts = line.split("\t")
+        if len(parts) < 7:
+            continue
+        domain = parts[0].lstrip(".").lower()
+        if not any(_domain_matches(domain, d) for d in _VK_COOKIE_DOMAINS):
+            continue
+        name, value = parts[5], parts[6]
+        previous = chosen.get(name)
+        if previous and _domain_matches(previous[0], "vk.ru") and not _domain_matches(domain, "vk.ru"):
+            continue
+        chosen[name] = (domain, value)
+    return "; ".join(f"{name}={value}" for name, (_, value) in chosen.items())
+
+
+class _VkAudioClient:
+    """Minimal client for the private VK web music API."""
+
+    def __init__(self, cookie: str):
+        self.cookie = cookie
+        self.token = ""
+        self.expires = 0
+        self.last_request = 0.0
+
+    def _headers(self) -> dict:
+        return {
+            "User-Agent": _VK_USER_AGENT,
+            "Origin": "https://vk.ru",
+            "Referer": "https://vk.ru/",
+            "Cookie": self.cookie,
+        }
+
+    def _refresh_token(self) -> str:
+        try:
+            r = requests.post(
+                _VK_WEB_TOKEN_URL,
+                data={"version": "1", "app_id": _VK_WEB_APP_ID},
+                headers=self._headers(),
+                timeout=30,
+                allow_redirects=False,
+            )
+        except Exception as e:
+            raise DownloadError(f"VK Music request failed: {str(e)[:150]}")
+        if r.status_code in (301, 302, 303, 307, 308, 401):
+            raise DownloadError("vk-audio-needs-cookies")
+        if r.status_code >= 400:
+            raise DownloadError(f"VK Music auth failed: HTTP {r.status_code}")
+        try:
+            data = (r.json() or {}).get("data") or {}
+        except Exception:
+            raise DownloadError("vk-audio-needs-cookies")
+        token = data.get("access_token") or ""
+        if not token:
+            raise DownloadError("vk-audio-needs-cookies")
+        self.token = token
+        try:
+            self.expires = int(data.get("expires") or 0)
+        except (TypeError, ValueError):
+            self.expires = 0
+        return token
+
+    def _ensure_token(self, force: bool = False) -> str:
+        if force or not self.token or (
+            self.expires and self.expires <= time.time() + 120
+        ):
+            return self._refresh_token()
+        return self.token
+
+    def _throttle(self) -> None:
+        # Keep the same gentle pacing as the official web player.
+        wait = self.last_request + 0.4 - time.time()
+        if wait > 0:
+            time.sleep(wait)
+        self.last_request = time.time()
+
+    def call(self, method: str, params: dict | None = None):
+        read = method in _VK_READ_METHODS
+        refreshed = False
+        retries = 0
+        while True:
+            token = self._ensure_token(force=False)
+            self._throttle()
+            form = dict(params or {})
+            form.update(
+                {
+                    "access_token": token,
+                    "v": _VK_API_VERSION,
+                    "client_id": _VK_WEB_APP_ID,
+                    "lang": "ru",
+                }
+            )
+            try:
+                r = requests.post(
+                    f"{_VK_API_BASE}{method}",
+                    data=form,
+                    headers=self._headers(),
+                    timeout=30,
+                    allow_redirects=False,
+                )
+            except Exception as e:
+                raise DownloadError(f"VK Music request failed: {str(e)[:150]}")
+            if r.status_code in (301, 302, 303, 307, 308, 401):
+                raise DownloadError("vk-audio-needs-cookies")
+            if r.status_code == 429:
+                if read and retries < 2:
+                    retries += 1
+                    time.sleep(2 * retries)
+                    continue
+                raise DownloadError("VK Music API rate limited")
+            if r.status_code >= 400:
+                raise DownloadError(f"VK Music API HTTP {r.status_code}")
+            try:
+                value = r.json() or {}
+            except Exception:
+                raise DownloadError("VK Music API returned invalid JSON")
+            error = value.get("error")
+            if error:
+                try:
+                    code = int(error.get("error_code") or -1)
+                except (TypeError, ValueError):
+                    code = -1
+                if code == 5 and read and not refreshed:
+                    self._refresh_token()
+                    refreshed = True
+                    continue
+                if code == 6 and read and retries < 2:
+                    retries += 1
+                    time.sleep(2 * retries)
+                    continue
+                if code == 5:
+                    raise DownloadError("vk-audio-needs-cookies")
+                if code in (14, 17, 24):
+                    raise DownloadError("VK Music API requires verification")
+                msg = error.get("error_msg") or f"code {code}"
+                raise DownloadError(f"VK Music API error: {str(msg)[:150]}")
+            if "response" not in value:
+                raise DownloadError("VK Music API: empty response")
+            return value["response"]
+
+
+def _vk_page_items(response) -> tuple[list[dict], int]:
+    """(items, total count) from a VK `{count, items}` or list response."""
+    if isinstance(response, list):
+        return response, len(response)
+    if isinstance(response, dict):
+        items = response.get("items") or []
+        try:
+            count = int(response.get("count") or len(items))
+        except (TypeError, ValueError):
+            count = len(items)
+        return list(items), count
+    return [], 0
+
+
+def _vk_track_key(track: dict) -> str:
+    return f"{track.get('owner_id')}_{track.get('id')}"
+
+
+def _vk_track_restricted(track: dict) -> bool:
+    if track.get("id") is None:
+        return True
+    restricted = track.get("content_restricted")
+    if restricted is None:
+        return False
+    try:
+        return bool(int(restricted))
+    except (TypeError, ValueError):
+        return bool(restricted)
+
+
+def _vk_track_api_id(track: dict) -> str:
+    key = _vk_track_key(track)
+    access_key = track.get("access_key")
+    return f"{key}_{access_key}" if access_key else key
+
+
+def _vk_cover_url(obj: dict) -> str:
+    """Best available cover URL from a VK track/playlist object."""
+    if not isinstance(obj, dict):
+        return ""
+    album = obj.get("album") if isinstance(obj.get("album"), dict) else {}
+    for holder in (album.get("thumb"), obj.get("thumb"), obj.get("photo")):
+        if not isinstance(holder, dict):
+            continue
+        for field in ("photo_1200", "photo_600", "photo_300", "photo_130"):
+            if holder.get(field):
+                return str(holder[field])
+    return ""
+
+
+def _vk_playlist_meta(client: _VkAudioClient, owner_id: int, playlist_id: int) -> dict:
+    """Playlist title/cover from audio.getPlaylists (best effort)."""
+    try:
+        page = client.call(
+            "audio.getPlaylists",
+            {"owner_id": str(owner_id), "offset": "0", "count": "100"},
+        )
+        items, _ = _vk_page_items(page)
+        for item in items:
+            try:
+                item_id = int(item.get("id") or 0)
+            except (TypeError, ValueError):
+                continue
+            if item_id == playlist_id:
+                return item
+    except DownloadError:
+        pass
+    return {}
+
+
+def _vk_resolve_track(client: _VkAudioClient, track: dict) -> dict:
+    """Refresh a track's signed media URL via audio.getById."""
+    try:
+        response = client.call("audio.getById", {"audios": _vk_track_api_id(track)})
+        items = response if isinstance(response, list) else _vk_page_items(response)[0]
+        for item in items:
+            if _vk_track_key(item) == _vk_track_key(track) and item.get("url"):
+                return item
+        if len(items) == 1 and items[0].get("url"):
+            return items[0]
+    except DownloadError as e:
+        access_log(f"vk audio resolve failed for {_vk_track_key(track)}: {str(e)[:120]}")
+    if track.get("url"):
+        return track
+    raise DownloadError(f"VK track {_vk_track_key(track)} has no playable URL")
+
+
+def _vk_download_track(url: str, out_path: str) -> None:
+    """Download a VK HLS audio URL to an mp3 with ffmpeg."""
+    cmd = [
+        "ffmpeg", "-y", "-loglevel", "error",
+        "-user_agent", _VK_USER_AGENT,
+        "-referer", "https://vk.ru/",
+        "-i", url,
+        "-vn", "-c:a", "libmp3lame", "-q:a", "0",
+        out_path,
+    ]
+    try:
+        subprocess.run(cmd, check=True, capture_output=True, timeout=300)
+    except subprocess.CalledProcessError as e:
+        detail = (e.stderr or b"").decode("utf-8", "replace")[-180:].strip()
+        raise DownloadError(f"VK audio download failed: {detail or 'ffmpeg error'}")
+    except subprocess.TimeoutExpired:
+        raise DownloadError("VK audio download timed out")
+    except Exception as e:
+        raise DownloadError(f"VK audio download failed: {str(e)[:150]}")
+
+
+def _write_vk_audio_track(
+    client: _VkAudioClient,
+    track: dict,
+    out_dir: str,
+    *,
+    playlist_url: str = "",
+    playlist_title: str = "",
+    position: int | None = None,
+    file_prefix: str = "",
+) -> tuple[str, dict]:
+    resolved = _vk_resolve_track(client, track)
+    track_key = _vk_track_key(resolved)
+    out = os.path.join(out_dir, f"{file_prefix}vk_{track_key}.mp3")
+    _vk_download_track(resolved["url"], out)
+    artist = resolved.get("artist") or ", ".join(
+        a.get("name", "")
+        for a in (resolved.get("main_artists") or [])
+        if isinstance(a, dict) and a.get("name")
+    )
+    title = resolved.get("title") or track_key
+    album_info = resolved.get("album") if isinstance(resolved.get("album"), dict) else {}
+    cover = _vk_cover_url(resolved) or _vk_cover_url(track)
+    meta = {
+        "title": title,
+        "artist": artist,
+        "album": album_info.get("title") or playlist_title or "",
+    }
+    if position is not None:
+        meta["track"] = position
+    _tag_mp3(out, meta, cover_url=cover or None)
+    full_title = f"{artist} - {title}" if artist else title
+    access_log(f"vk audio downloaded: {full_title[:80]}")
+    info = {
+        "id": track_key,
+        "title": full_title[:200],
+        "artist": artist,
+        "webpage_url": playlist_url,
+        "thumbnail": cover or None,
+        "duration": resolved.get("duration") or None,
+    }
+    return out, info
+
+
+def _fetch_vk_audio_playlist(
+    url: str,
+    out_dir: str,
+    on_track=None,
+    max_tracks: int = 50,
+    file_prefix: str = "",
+) -> tuple[list[str], list[dict], dict]:
+    """Download tracks of a VK audio playlist via the private web API.
+
+    Requires admin-uploaded VK browser cookies (`/cookies`). Returns
+    (paths, per-track infos, playlist info); broken tracks are skipped.
+    """
+    ref = vk_audio_playlist_id(url)
+    if not ref:
+        raise DownloadError("Not a VK audio playlist URL")
+    cookie_file = _cookie_for(url, "vk_audio")
+    if not cookie_file:
+        raise DownloadError("vk-audio-needs-cookies")
+    try:
+        cookie = _vk_cookie_header(cookie_file)
+    finally:
+        if os.path.exists(cookie_file):
+            try:
+                os.remove(cookie_file)
+            except OSError:
+                pass
+    if not cookie:
+        raise DownloadError("vk-audio-needs-cookies")
+
+    client = _VkAudioClient(cookie)
+    owner_id = ref["owner_id"]
+    playlist_id = ref["playlist_id"]
+    access_key = ref.get("access_key")
+    meta = _vk_playlist_meta(client, owner_id, playlist_id)
+    playlist_title = meta.get("title") or f"VK playlist {owner_id}_{playlist_id}"
+
+    base_params = {
+        "owner_id": str(owner_id),
+        "album_id": str(playlist_id),
+    }
+    if access_key:
+        base_params["access_key"] = access_key
+
+    tracks: list[dict] = []
+    seen: set[str] = set()
+    total_count = 0
+    offset = 0
+    page_size = 100
+    while len(tracks) < max_tracks:
+        params = dict(base_params)
+        params.update({"offset": str(offset), "count": str(page_size)})
+        page = client.call("audio.get", params)
+        items, count = _vk_page_items(page)
+        if offset == 0:
+            total_count = count
+        if not items:
+            break
+        for track in items:
+            if not isinstance(track, dict):
+                continue
+            key = _vk_track_key(track)
+            if key in seen:
+                continue
+            seen.add(key)
+            if _vk_track_restricted(track):
+                continue
+            tracks.append(track)
+            if len(tracks) >= max_tracks:
+                break
+        offset += page_size
+        if offset >= total_count:
+            break
+    if not tracks:
+        raise DownloadError("VK audio playlist has no downloadable tracks")
+
+    paths: list[str] = []
+    infos: list[dict] = []
+    errors: list[str] = []
+    for idx, track in enumerate(tracks, start=1):
+        label = track.get("title") or _vk_track_key(track)
+        if on_track:
+            try:
+                on_track(idx, len(tracks), label)
+            except Exception:
+                pass
+        try:
+            path, info = _write_vk_audio_track(
+                client,
+                track,
+                out_dir,
+                playlist_url=url,
+                playlist_title=playlist_title,
+                position=idx,
+                file_prefix=file_prefix,
+            )
+            paths.append(path)
+            infos.append(info)
+        except DownloadError as e:
+            errors.append(f"{label}: {str(e)[:120]}")
+            access_log(
+                f"vk audio track skipped ({_vk_track_key(track)}): {str(e)[:120]}"
+            )
+    if not paths:
+        detail = errors[-1] if errors else "no downloadable tracks"
+        raise DownloadError(f"VK audio playlist failed: {detail}")
+
+    cover = _vk_cover_url(meta)
+    info = {
+        "id": f"{owner_id}_{playlist_id}",
+        "title": playlist_title,
+        "webpage_url": url,
+        "thumbnail": cover or None,
+        "track_count": total_count or len(tracks),
+        "downloaded": len(paths),
+        "truncated": (
+            max(0, total_count - len(tracks))
+            if len(tracks) >= max_tracks and total_count > len(tracks)
+            else 0
+        ),
+        "limit": max_tracks,
+        "errors": errors,
+    }
+    return paths, infos, info
+
+
 _IG_STORY_ITEM_RE = re.compile(
     r"^(https?://(?:www\.)?instagram\.com)/stories/(?!highlights/)[^/?#]+/(\d+)"
 )
@@ -1051,14 +1785,23 @@ def _ig_http_get(
     timeout: int = 15,
     allow_redirects: bool | None = None,
     proxy: str | None = None,
+    impersonate: bool = False,
 ):
-    """GET for cookie validation with browser TLS impersonation when available."""
+    """GET for cookie validation; browser impersonation must stay consistent.
+
+    curl_cffi fills in matching User-Agent and Sec-Ch-Ua headers for its
+    impersonation profile, so a caller-supplied User-Agent must be dropped
+    or Instagram sees a User-Agent/client-hints mismatch.
+    """
     kwargs: dict = {"headers": headers, "timeout": timeout}
     if allow_redirects is not None:
         kwargs["allow_redirects"] = allow_redirects
     if proxy:
         kwargs["proxies"] = {"http": proxy, "https": proxy}
-    if cffi_requests is not None:
+    if impersonate and cffi_requests is not None:
+        kwargs["headers"] = {
+            k: v for k, v in headers.items() if k.lower() != "user-agent"
+        }
         kwargs["impersonate"] = impersonate_target or "chrome"
         return cffi_requests.get(url, **kwargs)
     return requests.get(url, **kwargs)
@@ -1103,6 +1846,7 @@ def _ig_web_session_probe(
             headers=headers,
             allow_redirects=False,
             proxy=proxy,
+            impersonate=True,
         )
     except Exception as e:
         return False, f"web: {str(e)[:80]}", False
@@ -1890,10 +2634,17 @@ def _fetch_media_files(
     `audio=True` downloads the soundtrack only (best audio → mp3 with tags)
     instead of a video — the inline "Audio only" result starts this way.
     """
+    if vk_audio_playlist_id(url):
+        # VK audio playlists are PM-only: guest/inline delivery is one message
+        # per query, so a multi-track playlist cannot be delivered there
+        raise DownloadError("vk-audio-playlist-pm-only")
     if yamusic_album_id(url):
         # albums are a PM-only feature: guest/inline delivery is one message
         # per query, so an album cannot be delivered there
         raise DownloadError("yamusic-album-pm-only")
+    if yamusic_playlist_id(url):
+        # same for playlists: multi-track lists need the PM delivery flow
+        raise DownloadError("yamusic-playlist-pm-only")
     if yamusic_track_id(url):
         path, info = _fetch_yamusic_track(url, config.output_folder)
         return [path], info, "direct"

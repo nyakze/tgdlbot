@@ -953,19 +953,39 @@ def test_ig_http_get_prefers_curl_cffi_impersonation(monkeypatch):
     monkeypatch.setattr(media, "impersonate_target", "chrome")
     out = media._ig_http_get(
         "https://www.instagram.com/",
-        headers={"A": "b"},
+        headers={"A": "b", "User-Agent": "custom"},
         allow_redirects=False,
         proxy="socks5h://home:1080",
+        impersonate=True,
     )
     assert out == "response"
     url, kwargs = calls[0]
     assert url == "https://www.instagram.com/"
     assert kwargs["impersonate"] == "chrome"
+    assert kwargs["headers"] == {"A": "b"}
     assert kwargs["allow_redirects"] is False
     assert kwargs["proxies"] == {
         "http": "socks5h://home:1080",
         "https": "socks5h://home:1080",
     }
+
+    # app/plain probes must keep the caller's User-Agent and skip impersonation
+    requests_calls = []
+
+    class FakeRequests:
+        @staticmethod
+        def get(url, **kwargs):
+            requests_calls.append((url, kwargs))
+            return "plain"
+
+    monkeypatch.setattr(media, "requests", FakeRequests)
+    out = media._ig_http_get(
+        "https://i.instagram.com/api/v1/accounts/current_user/",
+        headers={"User-Agent": "Instagram app"},
+    )
+    assert out == "plain"
+    assert requests_calls[0][1]["headers"] == {"User-Agent": "Instagram app"}
+    assert "impersonate" not in requests_calls[0][1]
 
 
 def test_fetch_media_files_instagram_starts_without_cookies(m, monkeypatch, tmp_path):

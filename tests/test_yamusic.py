@@ -45,10 +45,33 @@ def test_album_id_matching():
     assert media.yamusic_album_id(None) is None
 
 
+def test_playlist_id_matching():
+    assert media.yamusic_playlist_id(
+        "https://music.yandex.ru/playlists/8612fb11-a8b5-eaed-b00d-6a8840046de3"
+        "?utm_medium=copy_link&ref_id=19e0535f"
+    ) == {"uuid": "8612fb11-a8b5-eaed-b00d-6a8840046de3"}
+    assert media.yamusic_playlist_id(
+        "https://music.yandex.com/users/someone/playlists/7"
+    ) == {"user": "someone", "kind": "7"}
+    assert media.yamusic_playlist_id(
+        "https://music.yandex.ru/users/me/playlists/1"
+    ) == {"user": "me", "kind": "1"}
+    assert media.yamusic_playlist_id("https://music.yandex.ru/album/1/track/2") is None
+    assert media.yamusic_playlist_id("https://music.yandex.ru/album/1") is None
+    assert media.yamusic_playlist_id("https://youtube.com/playlists/123") is None
+    assert media.yamusic_playlist_id(None) is None
+    assert media.looks_like_audio(
+        "https://music.yandex.ru/playlists/8612fb11-a8b5-eaed-b00d-6a8840046de3"
+    )
+
+
 def test_non_track_detection():
-    # albums are supported now — only playlists/artist pages remain "non-track"
+    # tracks, albums and playlists are supported — only artist pages remain
     assert not media.yamusic_non_track("https://music.yandex.ru/album/40488986")
-    assert media.yamusic_non_track("https://music.yandex.ru/users/me/playlists/1")
+    assert not media.yamusic_non_track("https://music.yandex.ru/users/me/playlists/1")
+    assert not media.yamusic_non_track(
+        "https://music.yandex.ru/playlists/8612fb11-a8b5-eaed-b00d-6a8840046de3"
+    )
     assert media.yamusic_non_track("https://music.yandex.ru/artist/12345")
     assert not media.yamusic_non_track("https://music.yandex.ru/album/1/track/2")
     assert not media.yamusic_non_track("https://youtube.com/album/1")
@@ -370,6 +393,216 @@ def test_fetch_album_skips_broken_track(m, monkeypatch, tmp_path):
     assert album_info["errors"] and "Broken" in album_info["errors"][0]
 
 
+def test_fetch_playlist_flow(m, monkeypatch, tmp_path):
+    monkeypatch.setattr(media, "yandex_oauth_token", "tok")
+    playlist = {
+        "title": "My Mix",
+        "cover": {"uri": "avatars.yandex.net/pl/%%"},
+        "tracks": [
+            {
+                "id": "21",
+                "track": {
+                    "id": 21,
+                    "title": "One",
+                    "artists": [{"name": "A"}],
+                    "durationMs": 1000,
+                    "albums": [
+                        {
+                            "id": 500,
+                            "title": "Alb",
+                            "coverUri": "avatars.yandex.net/a/%%",
+                        }
+                    ],
+                    "trackPosition": {"index": 1},
+                },
+            },
+            {
+                "id": 22,
+                "track": {
+                    "id": 22,
+                    "title": "Gone",
+                    "artists": [{"name": "B"}],
+                    "available": False,
+                },
+            },
+            {"id": "23", "realId": 23},
+        ],
+    }
+    resolved = {
+        "id": 23,
+        "title": "Three",
+        "artists": [{"name": "C"}],
+        "durationMs": 3000,
+        "albums": [
+            {
+                "id": 501,
+                "title": "Alb2",
+                "year": 2020,
+                "coverUri": "avatars.yandex.net/b/%%",
+            }
+        ],
+    }
+    infos = [
+        {
+            "downloadInfoUrl": "https://storage/info.xml",
+            "codec": "mp3",
+            "bitrate": 320,
+        }
+    ]
+    xml = (
+        "<download-info><host>storage.mds.yandex.net</host>"
+        "<path>/get-file/x</path><ts>111</ts><s>sigs</s></download-info>"
+    )
+
+    def fake_get(url, **kwargs):
+        if url.startswith("https://api.music.yandex.net/playlist/8612fb11"):
+            assert url.endswith("?page-size=100&rich-tracks=true")
+            return _Resp({"result": playlist})
+        if any(
+            url.endswith(f"/tracks/{track_id}/download-info")
+            for track_id in (21, 23)
+        ):
+            return _Resp({"result": infos})
+        if url.endswith("info.xml"):
+            return _Resp(text=xml)
+        if url.startswith("https://storage.mds.yandex.net/get-mp3/"):
+            track_id = url.rsplit("track-id=", 1)[1]
+            return _Resp(content=f"MP3:{track_id}".encode())
+        raise AssertionError(f"unexpected url: {url}")
+
+    posts = []
+
+    def fake_post(url, **kwargs):
+        posts.append((url, kwargs.get("data")))
+        if url.endswith("/tracks"):
+            assert kwargs["data"]["track-ids"] == "23"
+            return _Resp({"result": [resolved]})
+        raise AssertionError(f"unexpected post: {url}")
+
+    monkeypatch.setattr(media.requests, "get", fake_get)
+    monkeypatch.setattr(media.requests, "post", fake_post)
+    tagged = []
+    monkeypatch.setattr(
+        media,
+        "_tag_mp3",
+        lambda p, meta, cover_url=None: tagged.append((meta, cover_url)),
+    )
+    progress = []
+
+    paths, track_infos, playlist_info = media._fetch_yamusic_playlist(
+        "https://music.yandex.ru/playlists/8612fb11-a8b5-eaed-b00d-6a8840046de3"
+        "?utm_medium=copy_link&ref_id=abc",
+        str(tmp_path),
+        on_track=lambda i, n, title: progress.append((i, n, title)),
+    )
+
+    assert [p.rsplit("/", 1)[-1] for p in paths] == [
+        "yamusic_21.mp3",
+        "yamusic_23.mp3",
+    ]
+    assert [t["webpage_url"] for t in track_infos] == [
+        "https://music.yandex.ru/album/500/track/21",
+        "https://music.yandex.ru/album/501/track/23",
+    ]
+    assert progress == [(1, 2, "One"), (2, 2, "Three")]
+    assert playlist_info["title"] == "My Mix"
+    assert playlist_info["thumbnail"] == "https://avatars.yandex.net/pl/orig"
+    assert playlist_info["track_count"] == 2
+    assert playlist_info["downloaded"] == 2
+    assert playlist_info["truncated"] == 0
+    assert playlist_info["limit"] == 50
+    assert tagged == [
+        (
+            {
+                "title": "One",
+                "artist": "A",
+                "album": "Alb",
+                "date": "",
+                "track": 1,
+                "genre": "",
+            },
+            "https://avatars.yandex.net/a/orig",
+        ),
+        (
+            {
+                "title": "Three",
+                "artist": "C",
+                "album": "Alb2",
+                "date": 2020,
+                "track": 2,
+                "genre": "",
+            },
+            "https://avatars.yandex.net/b/orig",
+        ),
+    ]
+    assert posts == [
+        (
+            "https://api.music.yandex.net/tracks",
+            {"track-ids": "23", "with-positions": "False"},
+        )
+    ]
+
+
+def test_fetch_playlist_legacy_link_skips_broken_and_truncates(
+    m, monkeypatch, tmp_path
+):
+    monkeypatch.setattr(media, "yandex_oauth_token", "tok")
+    playlist = {
+        "title": "Legacy",
+        "tracks": [
+            {"id": 31, "title": "Broken", "artists": [{"name": "A"}]},
+            {"id": 32, "title": "Fine", "artists": [{"name": "B"}]},
+            {"id": 33, "title": "Extra", "artists": [{"name": "C"}]},
+        ],
+    }
+    xml = (
+        "<download-info><host>storage.mds.yandex.net</host>"
+        "<path>/get-file/x</path><ts>111</ts><s>sigs</s></download-info>"
+    )
+
+    def fake_get(url, **kwargs):
+        if url == (
+            "https://api.music.yandex.net/users/someone/playlists/7"
+            "?page-size=100&rich-tracks=true"
+        ):
+            return _Resp({"result": playlist})
+        if url.endswith("/tracks/31/download-info"):
+            return _Resp({"error": {"name": "track-not-found"}})
+        if url.endswith("/tracks/32/download-info"):
+            return _Resp(
+                {
+                    "result": [
+                        {
+                            "downloadInfoUrl": "https://storage/info.xml",
+                            "codec": "mp3",
+                            "bitrate": 320,
+                        }
+                    ]
+                }
+            )
+        if url.endswith("info.xml"):
+            return _Resp(text=xml)
+        if url.startswith("https://storage.mds.yandex.net/get-mp3/"):
+            return _Resp(content=b"MP3")
+        raise AssertionError(f"unexpected url: {url}")
+
+    monkeypatch.setattr(media.requests, "get", fake_get)
+    monkeypatch.setattr(media, "_tag_mp3", lambda *a, **k: None)
+
+    paths, _track_infos, playlist_info = media._fetch_yamusic_playlist(
+        "https://music.yandex.ru/users/someone/playlists/7",
+        str(tmp_path),
+        max_tracks=2,
+    )
+
+    assert [p.rsplit("/", 1)[-1] for p in paths] == ["yamusic_32.mp3"]
+    assert playlist_info["title"] == "Legacy"
+    assert playlist_info["track_count"] == 3
+    assert playlist_info["downloaded"] == 1
+    assert playlist_info["truncated"] == 1
+    assert playlist_info["errors"] and "Broken" in playlist_info["errors"][0]
+
+
 def test_guest_path_intercepts_yamusic(m, monkeypatch):
     monkeypatch.setattr(
         media, "_fetch_yamusic_track", lambda url, out: ("fake.mp3", {"title": "T"})
@@ -387,6 +620,13 @@ def test_guest_path_refuses_album(m):
         media._fetch_media_files("https://music.yandex.ru/album/5046385")
 
 
+def test_guest_path_refuses_playlist(m):
+    with pytest.raises(DownloadError, match="yamusic-playlist-pm-only"):
+        media._fetch_media_files(
+            "https://music.yandex.ru/playlists/8612fb11-a8b5-eaed-b00d-6a8840046de3"
+        )
+
+
 def test_album_refusal_message(m):
     import main
     from strings import t
@@ -394,6 +634,15 @@ def test_album_refusal_message(m):
     assert main._download_error_message(
         "yamusic-album-pm-only", lang="en"
     ) == t("yamusic_album_pm_only", lang="en")
+
+
+def test_playlist_refusal_message(m):
+    import main
+    from strings import t
+
+    assert main._download_error_message(
+        "yamusic-playlist-pm-only", lang="en"
+    ) == t("yamusic_playlist_pm_only", lang="en")
 
 
 # ---------------------------------------------------------------------------
